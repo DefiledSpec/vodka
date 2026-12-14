@@ -220,7 +220,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "30c7024176888ad1df5a20e390a03cbea8dd211bef9b8baad2b1bd1a500feab8",
+        "2a1d28888c56f7560f73506fd7015eafc31693f569d1fe37cb861cbd9a868e66",
     );
 }
 
@@ -287,7 +287,7 @@ fn shipped_replacements() {
     assert_eq!(
         expected.insert(
             "07c93bfb77fecebb.compute.dxil",
-            "6ceeaf1ede51708a0dcd08b89cfc5b599b06c76890ca75b6fc0311335a9cc4d9",
+            "4ea9108dfb216e9262effdcf329a0240bea4dbbea3dd7002fa00fd5d3611b672",
         ),
         Some("7cc196a3f7decc337f35036853e84d75bc9d219c416569f6efc86e17f7ddb150")
     );

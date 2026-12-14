@@ -137,6 +137,12 @@ fn full_shadow_tile_combines_both_waves_before_allocating() {
     }
     let src = std::fs::read_to_string(dir.join("07c93bfb77fecebb.compute.hlsl")).unwrap();
     assert!(src.contains("[WaveSize(32)]") && src.contains("[numthreads(64, 1, 1)]"));
+    assert!(src.contains("shadow_tile_any(_150 >> 5u, _13667 == 4294967295u)"));
+    assert!(src.contains("return (shadowVotes[0] | shadowVotes[1]) != 0u;"));
+    assert_eq!(src.matches("heap_rwtex2d_float(_13697)").count(), 1);
+    assert!(src.contains("uint tileFlags = (_315 & 16u) | (_13684 ? 2u : 0u);"));
+    assert!(src.contains("tileFlags |= 1u;"));
+    assert!(src.contains("heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(tileFlags);"));
     let (_, after_write) = src.split_once("shadowHalves[halfIndex] = part;").unwrap();
     let (sync, reduction) = after_write
         .split_once("ShadowTileStats a = shadowHalves[0], b = shadowHalves[1]")
