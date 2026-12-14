@@ -214,13 +214,13 @@ fn replacement_inputs() {
         });
     let build = include_str!("../../../apps/larp/build.rs");
     pin(
-        "replacement sources and compiler options",
+        "replacement sources and compiler options including Full tile reduction",
         sources.chain([
             section(build, "const STAGES:", "fn modified(").to_owned(),
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "051bc2259ba6bf6cc606f3bbad8df2905b516d62534e83bbc5e7d14d047ce944",
+        "30c7024176888ad1df5a20e390a03cbea8dd211bef9b8baad2b1bd1a500feab8",
     );
 }
 
@@ -275,13 +275,22 @@ fn shipped_replacements() {
         "missing {}: build larp first or set VODKA_SHADER_REPLACE_DIR to a staged shader-replace folder",
         dir.display()
     );
-    let expected: BTreeMap<_, _> = SHA256SUMS
+    let mut expected: BTreeMap<_, _> = SHA256SUMS
         .lines()
         .map(|line| {
             let (digest, name) = line.split_once("  ").unwrap();
             (name, digest)
         })
         .collect();
+    // Keep the published list intact. Full now reduces both Wave32 halves
+    // of the tile. Its interface, views and all other programs must match.
+    assert_eq!(
+        expected.insert(
+            "07c93bfb77fecebb.compute.dxil",
+            "6ceeaf1ede51708a0dcd08b89cfc5b599b06c76890ca75b6fc0311335a9cc4d9",
+        ),
+        Some("7cc196a3f7decc337f35036853e84d75bc9d219c416569f6efc86e17f7ddb150")
+    );
     assert_eq!(expected.len(), 182);
     let mut names = Vec::new();
     for path in files(&dir) {
