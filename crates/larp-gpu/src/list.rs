@@ -1439,7 +1439,7 @@ extern "system" fn copy_texture_region(
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
-            if dst.kind != FOOTPRINT && crate::hairtables::is_table(dst.resource as usize) {
+            if crate::hairtables::read_at_recording(dst.kind == FOOTPRINT, dst.resource as usize) {
                 // By the submission the title may have the next frame's there.
                 list.fill_now(staging, data, bytes as usize);
             } else {
