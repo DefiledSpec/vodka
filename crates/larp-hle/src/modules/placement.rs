@@ -714,20 +714,41 @@ pub fn recording_priority_enabled() -> bool {
     *ON.get_or_init(|| recording_opt_in(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref()))
 }
 
+/// The priority a phase is recorded at under the title's cap `cap`.
+fn recording_target(cap: Option<i32>) -> i32 {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+    cap.map_or(THREAD_PRIORITY_HIGHEST, |max| max.min(THREAD_PRIORITY_HIGHEST))
+}
+
+/// The priority a subrender worker is held at for good
+/// (`VODKA_LPT_FIXED_PRIORITY`, `larp_gpu::threadprio::hold`): the level
+/// phases are recorded at ([`with_recording_priority`]), and no higher than
+/// `THREAD_PRIORITY_ABOVE_NORMAL` (+1) between them. `None` without
+/// `LARP_RECORD_PRIORITY`, where phases are not raised at all.
+pub fn recording_level() -> Option<i32> {
+    recording_priority_enabled().then(|| held_level(title_priority_max()))
+}
+
+fn held_level(cap: Option<i32>) -> i32 {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL;
+    recording_target(cap).min(THREAD_PRIORITY_ABOVE_NORMAL)
+}
+
 /// Preserve the title's priority cap and any priority change during a phase.
 /// In particular, a serial phase can run on a thread with other duties.
 /// The priority is read and set through `larp_gpu::threadprio`, which asks
 /// the system only where it may have changed since (`VODKA_PRIORITY_CACHE`).
+/// A subrender worker held at the level already (`VODKA_LPT_FIXED_PRIORITY`)
+/// records as it is: nothing to raise, nothing to restore.
 pub fn with_recording_priority<T>(record: impl FnOnce() -> T) -> T {
     if !recording_priority_enabled() {
         return record();
     }
-    record_at_priority(
-        title_priority_max(),
-        larp_gpu::threadprio::current,
-        larp_gpu::threadprio::set,
-        record,
-    )
+    let cap = title_priority_max();
+    if larp_gpu::threadprio::held(recording_target(cap)) {
+        return record();
+    }
+    record_at_priority(cap, larp_gpu::threadprio::current, larp_gpu::threadprio::set, record)
 }
 
 fn record_at_priority<T>(
@@ -736,8 +757,7 @@ fn record_at_priority<T>(
     set: impl Fn(i32) -> bool,
     record: impl FnOnce() -> T,
 ) -> T {
-    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
-    let target = cap.map_or(THREAD_PRIORITY_HIGHEST, |max| max.min(THREAD_PRIORITY_HIGHEST));
+    let target = recording_target(cap);
     let before = get();
     // GetThreadPriority returns i32::MAX on failure, which also skips the raise.
     if before >= target || !set(target) {
@@ -773,8 +793,11 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         }
     };
     let ok = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped);
-    // Any thread's, this one's included: a priority kept is asked again.
-    larp_gpu::threadprio::changed();
+    // That thread's (this one's by the pseudo-handle) priority kept is asked
+    // again. A subrender worker held at the recording level
+    // (`VODKA_LPT_FIXED_PRIORITY`) is raised back to it at its next task
+    // where this lowered it, never higher; a clamped value above it stays.
+    larp_gpu::threadprio::changed_on(thread as usize);
     ok
 }
 
@@ -846,6 +869,14 @@ mod tests {
             assert_eq!(result, expected);
             assert_eq!(get(), -2);
             assert_eq!(writes.get(), if expected == -2 { 0 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn held_level_is_the_recording_target_at_most_above_normal() {
+        for (cap, expected) in [(None, 1), (Some(15), 1), (Some(2), 1), (Some(1), 1), (Some(0), 0), (Some(-2), -2)] {
+            assert_eq!(super::held_level(cap), expected, "{cap:?}");
+            assert!(super::held_level(cap) <= super::recording_target(cap));
         }
     }
 

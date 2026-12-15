@@ -76,7 +76,7 @@ pub(crate) fn upload_heap_retain() -> bool {
 /// (`crate::pipeline::manifest`): none changes a pipeline.
 #[cfg(test)]
 pub(crate) const VODKA_SWITCHES: &[&str] =
-    &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW, SINGLES_AT_ONCE, PRIORITY_CACHE, HEAP_PASS_NOWAIT];
+    &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW, SINGLES_AT_ONCE, PRIORITY_CACHE, HEAP_PASS_NOWAIT, LPT_FIXED_PRIORITY];
 
 const HEAP_PASS_NOWAIT: &str = "VODKA_HEAP_PASS_NOWAIT";
 
@@ -147,6 +147,22 @@ fn singles_at_once_of(value: Option<&str>, default: u32) -> u32 {
 /// `crate::threadprio`: a thread's priority kept between the render
 /// phases' priority wrappers (default on; `0`/`off` asks the system each time).
 pub(crate) const PRIORITY_CACHE: &str = "VODKA_PRIORITY_CACHE";
+
+/// `VODKA_LPT_FIXED_PRIORITY=1` (default off): the subrender workers are
+/// held at the recording priority from their first task on, and their
+/// phases' priority wrappers neither raise nor restore (`crate::threadprio`).
+const LPT_FIXED_PRIORITY: &str = "VODKA_LPT_FIXED_PRIORITY";
+
+/// [`LPT_FIXED_PRIORITY`], read once.
+#[inline]
+pub(crate) fn lpt_fixed_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(LPT_FIXED_PRIORITY).ok().as_deref());
+        tracing::info!(on, "perf: subrender workers held at the recording priority ({LPT_FIXED_PRIORITY})");
+        on
+    })
+}
 
 /// [`fill_now`] kinds, a bit each.
 pub(crate) const FILL_NOW_TABLE: u8 = 1;

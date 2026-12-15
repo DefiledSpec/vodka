@@ -3602,14 +3602,48 @@ fn boost_from(old: i32, target: i32) -> Option<i32> {
     (old != THREAD_PRIORITY_ERROR_RETURN && old < target).then_some(old)
 }
 
+/// The priority a subrender worker is held at from its first task on
+/// (`VODKA_LPT_FIXED_PRIORITY=1`): the recording level of
+/// `LARP_RECORD_PRIORITY` (`placement::recording_level`, the title's cap and
+/// at most +1), so its phases' wrappers find it there and neither raise nor
+/// restore. `None` (as before) without either switch.
+fn lpt_fixed_level() -> Option<i32> {
+    static LEVEL: OnceLock<Option<i32>> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        if !larp_gpu::threadprio::lpt_fixed_priority() {
+            return None;
+        }
+        let level = larp_hle::modules::placement::recording_level();
+        match level {
+            Some(level) => tracing::info!(level, "subrender: workers held at the recording priority (VODKA_LPT_FIXED_PRIORITY)"),
+            None => tracing::info!("subrender: VODKA_LPT_FIXED_PRIORITY needs LARP_RECORD_PRIORITY=1; workers not held"),
+        }
+        level
+    })
+}
+
+/// Holds a subrender worker at [`lpt_fixed_level`] (raised where lower, never
+/// lowered). At every task: asks the system only the first time and after
+/// the title changed the thread's priority (`larp_gpu::threadprio`).
+#[inline]
+fn hold_lpt_worker() {
+    if let Some(level) = lpt_fixed_level() {
+        larp_gpu::threadprio::hold(level);
+    }
+}
+
 /// Boosts the current thread to [`boost_priority`] if it runs lower, returning
 /// its previous priority only when the boost took effect, so the caller
-/// restores exactly what it changed.
+/// restores exactly what it changed. A worker held at the boost's level or
+/// above ([`hold_lpt_worker`]) is left as it is.
 #[inline]
 fn boost_current_thread_priority() -> Option<i32> {
     #[cfg(windows)]
     {
         let target = boost_priority()?;
+        if larp_gpu::threadprio::held(target) {
+            return None;
+        }
         let old = boost_from(larp_gpu::threadprio::current(), target)?;
         if larp_gpu::threadprio::set(target) {
             Some(old)
@@ -3736,6 +3770,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     // The tier of the set this part belongs to, fixed when the set was injected.
     let tier = if light_part != 0 { LIGHT_TIER.load(Ordering::Acquire) } else { 0 };
     let is_4way = tier == 4;
+    hold_lpt_worker();
     let prev_prio = if rt_boost || (is_lighting && lighting_boost_enabled() && light_kind != 3) {
         boost_current_thread_priority()
     } else {
