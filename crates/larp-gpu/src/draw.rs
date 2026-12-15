@@ -2252,8 +2252,8 @@ impl SlotTable {
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
-        self.used = false;
-        self.built.reuse();
+        // The spare pool may already have cleared this build.
+        self.reuse();
     }
 }
 
@@ -12321,6 +12321,33 @@ mod tests {
                     assert!(Own::of(bits) == own);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn resetting_a_slot_forgets_its_binding_even_after_its_build_was_reused() {
+        for already_reused in [false, true] {
+            let mut slot = SlotTable {
+                table: 0x1000,
+                described: Described::Transient(0x2000),
+                used: true,
+                ..SlotTable::default()
+            };
+            slot.built.entries.push(5);
+            slot.built.made = true;
+            if already_reused {
+                slot.reuse();
+                assert_eq!(slot.described, Described::Transient(0x2000));
+            }
+            // Empty capacity is a probe for a second Built::reuse call.
+            // Active builds must trim it, already-cleared slots must skip it.
+            slot.built.entries.reserve(BUILT_KEEP_BYTES + 1);
+            slot.forget();
+            assert_eq!(slot.built.entries.capacity() != 0, already_reused);
+            assert_eq!(slot.table, 0);
+            assert_eq!(slot.described, Described::None);
+            assert!(!slot.used && !slot.built.made);
+            assert!(slot.built.entries.is_empty());
         }
     }
 
