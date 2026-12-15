@@ -1326,11 +1326,9 @@ fn threads() -> usize {
     // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
     // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
     // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
-    // alongside the Xbox title threads. Half logical cores (6 on 12T–16T, 8 on
-    // >16T) keeps both title and translator threads off each other's cores and
-    // reduces cross-CCX thrashing on dual-CCX 8C/16T Zen 2 CPUs.
-    let cap = if cpus <= 16 { 6 } else { 8 };
-    (cpus / 2).clamp(2, cap)
+    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
+    // keeps both title and translator threads off each other's cores.
+    (cpus / 2).clamp(2, 8)
 }
 
 #[cfg(test)]
