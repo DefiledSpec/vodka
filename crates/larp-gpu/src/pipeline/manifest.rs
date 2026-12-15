@@ -222,6 +222,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LIGHTING_PROF",
     "LARP_P11_SPLIT",
     "LARP_RT_PHASE_BOOST",
+    // Picks the CPU lock of global table rewrites (`apps/larp` hooks).
+    "LARP_GLOBAL_TABLE_LOCK",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -966,7 +968,7 @@ mod tests {
             "LARP_LPT_HOIST_DEP", "LARP_LPT_DYNAMIC_POP",
             "LARP_LIGHTING_SPLIT", "LARP_LIGHTING_SPLIT_3WAY", "LARP_LIGHTING_SPLIT_4WAY",
             "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
-            "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST",
+            "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST", "LARP_GLOBAL_TABLE_LOCK",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
