@@ -154,6 +154,20 @@ pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12C
     unsafe { queue.ExecuteCommandLists(lists) };
 }
 
+/// [`execute`] without the wait for pending paging, for lists that name no
+/// texture (`Host::copy_send`, `VODKA_COPY_GATE=0`): only textures are
+/// paged asynchronously ([`enqueue`], from the creation of read-only
+/// textures), so nothing those lists read or write is still being paged.
+/// A list of another queue that names a texture still waits at its own
+/// [`execute`].
+///
+/// # Safety
+/// As [`execute`]; and the lists reference no texture.
+pub(crate) unsafe fn execute_buffers_only(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    // SAFETY: the caller meets ExecuteCommandLists' requirements.
+    unsafe { queue.ExecuteCommandLists(lists) };
+}
+
 fn gate(queue: &ID3D12CommandQueue) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;

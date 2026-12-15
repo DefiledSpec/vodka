@@ -8655,7 +8655,14 @@ impl Host {
                     counts[2 * copy.class as usize + 1] += len;
                 });
                 list.Close()?;
-                crate::residency::execute(&self.copy_queue, &[Some((*list).clone())]);
+                if crate::perf_flags::copy_gate() {
+                    crate::residency::execute(&self.copy_queue, &[Some((*list).clone())]);
+                } else {
+                    // `VODKA_COPY_GATE=0`: the list holds `CopyBufferRegion`s
+                    // only (buffers to buffers), and only textures wait for
+                    // paging (`crate::residency`).
+                    crate::residency::execute_buffers_only(&self.copy_queue, &[Some((*list).clone())]);
+                }
                 Ok(())
             })
         };

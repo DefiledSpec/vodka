@@ -75,10 +75,11 @@ pub(crate) fn upload_heap_retain() -> bool {
 /// keeps them out of the pipeline warm manifest's identity
 /// (`crate::pipeline::manifest`): none changes a pipeline.
 #[cfg(test)]
-pub(crate) const VODKA_SWITCHES: &[&str] = &[PARK_CLOSE, FOLD_BARRIERS];
+pub(crate) const VODKA_SWITCHES: &[&str] = &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE];
 
 const PARK_CLOSE: &str = "VODKA_PARK_CLOSE";
 const FOLD_BARRIERS: &str = "VODKA_FOLD_BARRIERS";
+const COPY_GATE: &str = "VODKA_COPY_GATE";
 
 /// A title list's native `Close` parked for the submitter, which may append
 /// the submission's maintenance to it (`HostList::close_title`,
@@ -101,6 +102,16 @@ pub(crate) fn park_close() -> bool {
 pub(crate) fn fold_barrier_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, FOLD_BARRIERS, "barrier-only title lists folded into the submitter's prelude")
+}
+
+/// The copy queue's lists (`Host::copy_send`) wait for pending texture
+/// paging like every host submission (`crate::residency::execute`,
+/// `VODKA_COPY_GATE`, default on). Off: they skip that wait; they copy
+/// buffers only, and only textures are paged asynchronously.
+#[inline]
+pub(crate) fn copy_gate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, COPY_GATE, "copy queue waits for texture paging")
 }
 
 #[cfg(test)]
