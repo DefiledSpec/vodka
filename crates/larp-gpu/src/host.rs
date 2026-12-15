@@ -12546,10 +12546,17 @@ impl HostList {
 
     /// Finish the title's recording work on its worker. Keep a bounded
     /// number of native lists available to the submitter for maintenance
-    /// appended after the title's final command.
+    /// appended after the title's final command (not with
+    /// `VODKA_PARK_CLOSE=0`, [`crate::perf_flags::park_close`]: the native
+    /// list is closed here, and the submitter records that maintenance into
+    /// a small list of its own at the same place, as when
+    /// [`MOST_PENDING_CLOSES`] are parked).
     pub(crate) fn close_title(&self) {
         self.prepare_close();
-        let can_park = self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();
+        let can_park = crate::perf_flags::park_close()
+            && self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS
+            && late()
+            && !dred_on();
         #[cfg(feature = "diagnostics")]
         let can_park = can_park && crate::capture::folder().is_none() && !crate::passrec::on();
         if can_park

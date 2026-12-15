@@ -999,6 +999,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn vodka_switches_stay_out_of_the_identity() {
+        for var in crate::perf_flags::VODKA_SWITCHES {
+            assert!(!affects_blobs(OsStr::new(var)), "{var} would invalidate the warm manifest");
+        }
+    }
+
     fn name(n: u8) -> [u8; 16] {
         [n; 16]
     }

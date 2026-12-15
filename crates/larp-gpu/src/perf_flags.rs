@@ -71,6 +71,26 @@ pub(crate) fn upload_heap_retain() -> bool {
     env_bool(&ON, "LARP_UPLOAD_HEAP_RETAIN", "bounded upload heap reserve")
 }
 
+/// The `VODKA_*` submit-thread switches below. `VODKA_*` (not `LARP_*`)
+/// keeps them out of the pipeline warm manifest's identity
+/// (`crate::pipeline::manifest`): none changes a pipeline.
+#[cfg(test)]
+pub(crate) const VODKA_SWITCHES: &[&str] = &[PARK_CLOSE];
+
+const PARK_CLOSE: &str = "VODKA_PARK_CLOSE";
+
+/// A title list's native `Close` parked for the submitter, which may append
+/// the submission's maintenance to it (`HostList::close_title`,
+/// `VODKA_PARK_CLOSE`, default on). Off: the thread that closes the title's
+/// list closes the native list too, and that maintenance goes into a small
+/// list of its own at the same place in the same submission (the path taken
+/// already when `MOST_PENDING_CLOSES` lists are parked or with DRED).
+#[inline]
+pub(crate) fn park_close() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, PARK_CLOSE, "title list closes parked for the submitter")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
@@ -88,6 +108,13 @@ mod tests {
     fn zero_or_off_turn_it_off_even_with_spaces() {
         for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
             assert!(!flag_on(Some(OsStr::new(v))), "{v:?} should turn the flag off");
+        }
+    }
+
+    #[test]
+    fn vodka_switches_are_named_vodka() {
+        for var in super::VODKA_SWITCHES {
+            assert!(var.starts_with("VODKA_"), "{var}");
         }
     }
 }
