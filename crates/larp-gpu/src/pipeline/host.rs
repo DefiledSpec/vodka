@@ -614,6 +614,61 @@ pub(crate) struct Stage {
     pub(crate) lean: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
+    /// Of its promoted bindings above, what each bind asks ([`Promoted::of`],
+    /// made with the stage once they are all in).
+    pub(crate) promoted: Promoted,
+}
+
+/// What a bind asks of a [`Stage`]'s promoted bindings, which do not change
+/// after the stage is made: found once rather than at each draw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Promoted {
+    /// Promoted table SRVs or UAVs, single or bundled (read through the view heap).
+    pub(crate) views: bool,
+    /// No promoted table UAV, single or bundled.
+    pub(crate) read_only: bool,
+    /// Root arguments of the promoted SRVs, table SRVs, SRV bundle and CBVs.
+    pub(crate) total_args: usize,
+}
+
+impl Promoted {
+    pub(crate) fn of(stage: &Stage) -> Self {
+        Self {
+            views: !stage.promoted_table_srvs.is_empty()
+                || stage.promoted_bundle.is_some()
+                || !stage.promoted_table_uavs.is_empty()
+                || stage.promoted_uav_bundle.is_some(),
+            read_only: stage.promoted_table_uavs.is_empty() && stage.promoted_uav_bundle.is_none(),
+            total_args: stage.promoted_srvs.len()
+                + stage.promoted_table_srvs.len()
+                + usize::from(stage.promoted_bundle.is_some())
+                + stage.promoted_cbvs.len(),
+        }
+    }
+}
+
+/// Of all of a [`HostPipeline`]'s stages, what each draw asks of them
+/// ([`Binds::of`]): whether any reads view tables through lists, and whether
+/// any has promoted SRVs, views ([`Promoted::views`]) or CBVs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Binds {
+    pub(crate) lists: bool,
+    pub(crate) promoted_srvs: bool,
+    pub(crate) promoted_views: bool,
+    pub(crate) promoted_cbvs: bool,
+}
+
+impl Binds {
+    pub(crate) fn of(stages: &[Stage]) -> Self {
+        let mut b = Self::default();
+        for s in stages {
+            b.lists |= s.plan.lists;
+            b.promoted_srvs |= !s.promoted_srvs.is_empty();
+            b.promoted_views |= s.promoted.views;
+            b.promoted_cbvs |= !s.promoted_cbvs.is_empty();
+        }
+        b
+    }
 }
 
 /// A stage's bundle of promoted table SRVs or UAVs: one root descriptor table
@@ -879,6 +934,8 @@ pub(crate) struct HostPipeline {
     pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// What each draw asks of the stages ([`Binds::of`] of `stages`).
+    pub(crate) binds: Binds,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Arc<[Input]>,
@@ -1125,6 +1182,7 @@ impl HostPipeline {
                 fallback: stage_fallback,
                 lean,
                 plan: translated.plan(),
+                promoted: Promoted::default(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -1484,6 +1542,7 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            stage.promoted = Promoted::of(&stage);
             bound.push(stage);
         }
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
@@ -1633,6 +1692,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                binds: Binds::of(&bound),
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1700,6 +1760,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                binds: Binds::of(&bound),
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1848,6 +1909,7 @@ impl HostPipeline {
             root,
             pso_unk,
             root_unk,
+            binds: Binds::of(&bound),
             stages: bound,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
