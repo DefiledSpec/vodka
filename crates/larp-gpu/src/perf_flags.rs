@@ -75,7 +75,8 @@ pub(crate) fn upload_heap_retain() -> bool {
 /// keeps them out of the pipeline warm manifest's identity
 /// (`crate::pipeline::manifest`): none changes a pipeline.
 #[cfg(test)]
-pub(crate) const VODKA_SWITCHES: &[&str] = &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW, SINGLES_AT_ONCE, PRIORITY_CACHE];
+pub(crate) const VODKA_SWITCHES: &[&str] =
+    &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW, SINGLES_AT_ONCE, PRIORITY_CACHE, LPT_FIXED_PRIORITY];
 
 const PARK_CLOSE: &str = "VODKA_PARK_CLOSE";
 const FOLD_BARRIERS: &str = "VODKA_FOLD_BARRIERS";
@@ -115,6 +116,30 @@ fn singles_at_once_of(value: Option<&str>, default: u32) -> u32 {
 /// `crate::threadprio`: a thread's priority kept between the render
 /// phases' priority wrappers (default on; `0`/`off` asks the system each time).
 pub(crate) const PRIORITY_CACHE: &str = "VODKA_PRIORITY_CACHE";
+
+/// `VODKA_LPT_FIXED_PRIORITY=1` (default off): the subrender workers are
+/// held at the recording priority from their first task on, and their
+/// phases' priority wrappers neither raise nor restore (`crate::threadprio`).
+const LPT_FIXED_PRIORITY: &str = "VODKA_LPT_FIXED_PRIORITY";
+
+/// Whether a default-off switch's value turns it on: `1`, `on` or `true`,
+/// trimmed.
+fn opt_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    })
+}
+
+/// [`LPT_FIXED_PRIORITY`], read once.
+#[inline]
+pub(crate) fn lpt_fixed_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var_os(LPT_FIXED_PRIORITY).as_deref());
+        tracing::info!(on, "perf: subrender workers held at the recording priority ({LPT_FIXED_PRIORITY})");
+        on
+    })
+}
 
 /// [`fill_now`] kinds, a bit each.
 pub(crate) const FILL_NOW_TABLE: u8 = 1;
@@ -235,6 +260,17 @@ mod tests {
         assert_eq!(of(Some("257"), 16), 16);
         assert_eq!(of(Some("-4"), 16), 16);
         assert_eq!(of(Some("lots"), 16), 16);
+    }
+
+    #[test]
+    fn opt_in_switches_need_an_explicit_yes() {
+        use super::opt_in;
+        for v in [None, Some(""), Some("0"), Some("off"), Some("yes please")] {
+            assert!(!opt_in(v.map(OsStr::new)), "{v:?}");
+        }
+        for v in ["1", " 1 ", "ON", "true"] {
+            assert!(opt_in(Some(OsStr::new(v))), "{v:?}");
+        }
     }
 
     #[test]

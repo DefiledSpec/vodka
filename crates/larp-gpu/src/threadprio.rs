@@ -16,6 +16,10 @@
 //! change by another thread that lands before the epoch moves reads as if
 //! it had come after this thread's read, an order the calls could have had
 //! anyway.
+//!
+//! A thread can also be held at a priority for good ([`hold`],
+//! `VODKA_LPT_FIXED_PRIORITY` on the subrender workers): the wrappers then
+//! see it is already there ([`held`]) and neither raise nor restore.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -43,17 +47,29 @@ static SLOT_EPOCH: [Slot; SLOTS] = [const { Slot(AtomicU64::new(0)) }; SLOTS];
 /// No slot yet ([`SLOT`]).
 const NO_SLOT: usize = usize::MAX;
 
+/// Not held ([`HELD`]).
+const NOT_HELD: i32 = i32::MIN;
+
 thread_local! {
     /// The epoch and slot epoch the thread's priority was had at, and that
     /// priority.
     static KNOWN: Cell<(u64, u64, i32)> = const { Cell::new((0, 0, 0)) };
     /// The thread's slot of [`SLOT_EPOCH`], once had.
     static SLOT: Cell<usize> = const { Cell::new(NO_SLOT) };
+    /// The priority the thread is held at ([`hold`]), or [`NOT_HELD`].
+    static HELD: Cell<i32> = const { Cell::new(NOT_HELD) };
 }
 
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     crate::perf_flags::env_bool(&ON, crate::perf_flags::PRIORITY_CACHE, "thread priority kept between phases")
+}
+
+/// `VODKA_LPT_FIXED_PRIORITY` (default off): the subrender workers are held
+/// at the recording priority from their first task on, and their phases'
+/// wrappers neither raise nor restore ([`hold`], [`held`]).
+pub fn lpt_fixed_priority() -> bool {
+    crate::perf_flags::lpt_fixed_priority()
 }
 
 /// The slot of [`SLOT_EPOCH`] of a thread id. Windows thread ids are
@@ -125,6 +141,23 @@ pub fn set(priority: i32) -> bool {
     let ok = raw_set(priority);
     KNOWN.set(if ok { (epoch, own, priority) } else { (0, 0, 0) });
     ok
+}
+
+/// Holds the calling thread at `level` or above from now on: raised to it
+/// where it runs lower, never lowered. Call again where the thread may have
+/// been changed since (the subrender workers do, at each task): only a
+/// thread whose priority was changed asks the system again.
+pub fn hold(level: i32) {
+    let now = current();
+    let at = now != ERROR_RETURN && (now >= level || set(level));
+    HELD.set(if at { level } else { NOT_HELD });
+}
+
+/// Whether the calling thread is held ([`hold`]) at `target` or above, and
+/// is there still: a wrapper raising it to `target` has nothing to do.
+pub fn held(target: i32) -> bool {
+    let level = HELD.get();
+    level != NOT_HELD && level >= target && current() >= level
 }
 
 /// `GetCurrentThread`'s pseudo-handle.
@@ -279,5 +312,37 @@ mod tests {
         .unwrap();
         go_tx.send(()).unwrap();
         assert!(!other.join().unwrap(), "the other thread's slot moved: it asks again");
+    }
+
+    #[test]
+    fn a_held_thread_is_raised_once_and_never_lowered() {
+        let _serial = serial();
+        std::thread::spawn(|| {
+            let before = raw_get();
+            assert!(!held(i32::MIN + 1), "not held");
+            assert!(set(-1));
+            hold(1);
+            assert_eq!(raw_get(), 1);
+            assert!(held(1));
+            assert!(held(0));
+            assert!(!held(2), "held below the target: the wrapper raises");
+            if enabled() {
+                // Lowered behind its back and announced: not there until held again.
+                assert!(raw_set(-1));
+                changed_on(CURRENT_THREAD);
+                assert!(!held(1));
+                hold(1);
+                assert_eq!(raw_get(), 1);
+                assert!(held(1));
+            }
+            // Higher already: left as it is.
+            assert!(set(2));
+            hold(1);
+            assert_eq!(raw_get(), 2);
+            assert!(held(1));
+            assert!(set(before));
+        })
+        .join()
+        .unwrap();
     }
 }
