@@ -11442,6 +11442,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let fold_barriers =
             fold_barriers && firsts.is_none() && crate::capture::folder().is_none() && !crate::passrec::on();
+        // `VODKA_FOLD_BARRIERS=0`: a barrier-only list is sent as recorded
+        // (closed on its worker, its barriers in it) at the place its
+        // folded barriers would have gone. Only the fold itself: appending
+        // maintenance to title lists still follows `fold_barriers`.
+        let fold_barrier_lists = fold_barriers && crate::perf_flags::fold_barrier_lists();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
@@ -11588,7 +11593,7 @@ impl Host {
             let repeat_sync = repeat.again && repeat.syncs;
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
             let released = list.released();
-            let folded = list.fold_barriers(fold_barriers && !released, unique);
+            let folded = list.fold_barriers(fold_barrier_lists && !released, unique);
             let send_title_list = !released && folded.is_none() && (own || list.has_gpu_work());
             if let Some(batches) = folded {
                 list.layouts_submitted();

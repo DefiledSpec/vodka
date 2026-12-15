@@ -75,9 +75,10 @@ pub(crate) fn upload_heap_retain() -> bool {
 /// keeps them out of the pipeline warm manifest's identity
 /// (`crate::pipeline::manifest`): none changes a pipeline.
 #[cfg(test)]
-pub(crate) const VODKA_SWITCHES: &[&str] = &[PARK_CLOSE];
+pub(crate) const VODKA_SWITCHES: &[&str] = &[PARK_CLOSE, FOLD_BARRIERS];
 
 const PARK_CLOSE: &str = "VODKA_PARK_CLOSE";
+const FOLD_BARRIERS: &str = "VODKA_FOLD_BARRIERS";
 
 /// A title list's native `Close` parked for the submitter, which may append
 /// the submission's maintenance to it (`HostList::close_title`,
@@ -89,6 +90,17 @@ const PARK_CLOSE: &str = "VODKA_PARK_CLOSE";
 pub(crate) fn park_close() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, PARK_CLOSE, "title list closes parked for the submitter")
+}
+
+/// A title list that holds only barriers is not sent: the submitter records
+/// its barriers again into the submission's maintenance at its place
+/// (`HostList::fold_barriers`, `VODKA_FOLD_BARRIERS`, default on). Off: its
+/// native list, closed on the title's thread with those barriers, is sent
+/// at that place instead, as with DRED.
+#[inline]
+pub(crate) fn fold_barrier_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, FOLD_BARRIERS, "barrier-only title lists folded into the submitter's prelude")
 }
 
 #[cfg(test)]
