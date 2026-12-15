@@ -1731,6 +1731,17 @@ thread_local! {
     static LOCKED: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
     static HELD: std::cell::RefCell<Vec<std::sync::RwLockWriteGuard<'static, ()>>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// No table locks are taken ([`set_try_only`]): a nested rewrite
+    /// of a block another thread is rewriting must never wait on that
+    /// thread's table locks, or the two could wait on each other.
+    static TRY_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While on, [`table_writing`] takes no table lock (a draw may then read that
+/// table mid-rewrite for a frame) instead of waiting. Returns the previous
+/// setting.
+pub(crate) fn set_try_only(on: bool) -> bool {
+    TRY_ONLY.replace(on)
 }
 
 /// A rewrite of a global table under way on this thread (not `Send`: the locks
@@ -1766,7 +1777,11 @@ pub(crate) fn table_writing(i: u32) {
         SAID.call_once(|| tracing::info!(table = i, locks = TABLES, "deferred lists: a table past the lock count; it shares a lock"));
     }
     let table = i as usize % TABLES;
-    if !REWRITING.get() || LOCKED.get() >> table & 1 != 0 {
+    if !REWRITING.get() || LOCKED.get() >> table & 1 != 0 || TRY_ONLY.get() {
+        // TRY_ONLY: a nested rewrite of a block another thread holds takes no
+        // table lock at all. A table's locks are then only ever held by the
+        // holder of its block's lock, so no two rewriters can wait on each
+        // other (draws may read this table mid-rewrite for that frame).
         return;
     }
     HELD.with_borrow_mut(|held| {

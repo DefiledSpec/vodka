@@ -3198,6 +3198,12 @@ pub fn thin_drain() -> Option<impl Sized> {
     thin::drain()
 }
 
+/// Inside a rewrite: take no persistent table lock while on
+/// (`thin::set_try_only`: none are taken). Returns the previous setting.
+pub fn thin_try_only(on: bool) -> bool {
+    thin::set_try_only(on)
+}
+
 /// Held around a draw's reading of persistent table `i` (none unless list
 /// calls are written down: `thin`).
 pub(crate) fn table_reading(i: u32) -> Option<impl Sized> {

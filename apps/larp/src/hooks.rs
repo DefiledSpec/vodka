@@ -1474,17 +1474,25 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    if block_written(index) {
         return original(context, block);
+    }
+    if GLOBAL_TABLE_INSIDE.get() {
+        return nested_bind(original, context, block, index);
+    }
+    if per_block_locks() {
+        return per_block_bind(original, context, block, index);
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+            // Was the holder rewriting this same block (a wait that is
+            // needed) or another one (a wait only the single lock makes)?
+            let holding = GLOBAL_TABLE_HOLDING.load(Ordering::Relaxed);
+            GLOBAL_TABLE_STATS[if holding == index + 1 { STAT_WAIT_SAME } else { STAT_WAIT_OTHER }]
+                .fetch_add(1, Ordering::Relaxed);
             if waited.is_power_of_two() {
                 tracing::debug!(
                     "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
@@ -1496,6 +1504,8 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    GLOBAL_TABLE_STATS[STAT_FIRST].fetch_add(1, Ordering::Relaxed);
+    GLOBAL_TABLE_HOLDING.store(index + 1, Ordering::Relaxed);
     // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
     // are kept from the draws being translated until it ends. Under the lock
     // above: one rewrite at a time takes the tables' locks.
@@ -1504,8 +1514,142 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let result = original(context, block);
     GLOBAL_TABLE_INSIDE.set(false);
     drop(drained);
+    GLOBAL_TABLE_HOLDING.store(0, Ordering::Relaxed);
     drop(held);
+    report_global_table_stats();
     result
+}
+
+/// Whether block `index`'s byte says its table is written this frame.
+fn block_written(index: usize) -> bool {
+    index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: the title's array of a byte per block, in its image.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+}
+
+/// `LARP_GLOBAL_TABLE_LOCK=block`: a lock per block in place of the one
+/// lock for all of them, so rewrites of different blocks run side by side
+/// (a profile on an 8-core Zen 2 had the title's recording threads spend
+/// two thirds of their time in these binds waiting on the single lock,
+/// mostly, by the counters below, for rewrites of other blocks).
+fn per_block_locks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_GLOBAL_TABLE_LOCK").is_ok_and(|v| v.trim().eq_ignore_ascii_case("block"));
+        tracing::info!(
+            per_block = on,
+            "global tables: {} (LARP_GLOBAL_TABLE_LOCK=block|global)",
+            if on { "a lock per block" } else { "one lock for all blocks" }
+        );
+        on
+    })
+}
+
+const BLOCK_LOCKS: usize = 128;
+static GLOBAL_TABLE_BLOCK_LOCKS: [std::sync::Mutex<()>; BLOCK_LOCKS] =
+    [const { std::sync::Mutex::new(()) }; BLOCK_LOCKS];
+/// Block + 1 whose table the holder of [`GLOBAL_TABLE_LOCK`] rewrites, 0 for none.
+static GLOBAL_TABLE_HOLDING: AtomicUsize = AtomicUsize::new(0);
+const STAT_FIRST: usize = 0;
+const STAT_WAIT_SAME: usize = 1;
+const STAT_WAIT_OTHER: usize = 2;
+const STAT_NESTED: usize = 3;
+const STAT_NESTED_BUSY: usize = 4;
+static GLOBAL_TABLE_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static GLOBAL_TABLE_REPORTED: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// Per-block mode: locks of blocks this thread rewrites inside another
+    /// block's rewrite, let go when the outer rewrite ends.
+    static GLOBAL_TABLE_NESTED: std::cell::RefCell<Vec<std::sync::MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn lock_block(index: usize) -> std::sync::MutexGuard<'static, ()> {
+    let lock = &GLOBAL_TABLE_BLOCK_LOCKS[index % BLOCK_LOCKS];
+    match lock.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            GLOBAL_TABLE_STATS[STAT_WAIT_SAME].fetch_add(1, Ordering::Relaxed);
+            lock.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+}
+
+/// A frame's first bind of a block with a lock per block. The thread holds
+/// no other block's lock when it waits here, so this wait closes no cycle;
+/// binds nested inside never wait ([`nested_bind`]).
+fn per_block_bind(original: extern "system" fn(u64, u64) -> u64, context: u64, block: u64, index: usize) -> u64 {
+    let held = lock_block(index);
+    if block_written(index) {
+        // The thread that held it rewrote this block: bind the address alone.
+        drop(held);
+        return original(context, block);
+    }
+    GLOBAL_TABLE_STATS[STAT_FIRST].fetch_add(1, Ordering::Relaxed);
+    let drained = larp_hle::thin_drain();
+    GLOBAL_TABLE_INSIDE.set(true);
+    let result = original(context, block);
+    GLOBAL_TABLE_INSIDE.set(false);
+    // Tables' locks first (taken last), then nested blocks', then this one's.
+    drop(drained);
+    GLOBAL_TABLE_NESTED.with_borrow_mut(Vec::clear);
+    drop(held);
+    report_global_table_stats();
+    result
+}
+
+/// A bind of a block not yet written, inside another block's rewrite on
+/// this thread. With the single lock, nothing more to take. With a lock per
+/// block, the inner block's lock is taken only if free at once; if another
+/// thread is rewriting that block, this rewrite of it takes the tables'
+/// locks without waiting either, so two threads each inside a block the
+/// other's setter binds cannot wait on each other. The cost there is the
+/// title's own behaviour for that table that frame (two rewrites at once).
+fn nested_bind(original: extern "system" fn(u64, u64) -> u64, context: u64, block: u64, index: usize) -> u64 {
+    GLOBAL_TABLE_STATS[STAT_NESTED].fetch_add(1, Ordering::Relaxed);
+    if !per_block_locks() {
+        return original(context, block);
+    }
+    match GLOBAL_TABLE_BLOCK_LOCKS[index % BLOCK_LOCKS].try_lock() {
+        Ok(held) => {
+            GLOBAL_TABLE_NESTED.with_borrow_mut(|n| n.push(held));
+            original(context, block)
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            GLOBAL_TABLE_NESTED.with_borrow_mut(|n| n.push(e.into_inner()));
+            original(context, block)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            GLOBAL_TABLE_STATS[STAT_NESTED_BUSY].fetch_add(1, Ordering::Relaxed);
+            let was = larp_hle::thin_try_only(true);
+            let result = original(context, block);
+            larp_hle::thin_try_only(was);
+            result
+        }
+    }
+}
+
+/// Every 10 s at most: the first binds and their waits since the start.
+fn report_global_table_stats() {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let last = GLOBAL_TABLE_REPORTED.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 10_000
+        || GLOBAL_TABLE_REPORTED.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let s = |i: usize| GLOBAL_TABLE_STATS[i].load(Ordering::Relaxed);
+    tracing::info!(
+        per_block = per_block_locks(),
+        first_binds = s(STAT_FIRST),
+        waits_same_block = s(STAT_WAIT_SAME),
+        waits_other_block = s(STAT_WAIT_OTHER),
+        nested = s(STAT_NESTED),
+        nested_busy = s(STAT_NESTED_BUSY),
+        "global tables: binds that rewrote a block's table, and the waits"
+    );
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
