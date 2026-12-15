@@ -1483,9 +1483,9 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if per_block_locks() {
         return per_block_bind(original, context, block, index);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    let (held, waited) = match GLOBAL_TABLE_LOCK.try_lock() {
+        Ok(held) => (held, false),
+        Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), false),
         Err(std::sync::TryLockError::WouldBlock) => {
             let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
             // Was the holder rewriting this same block (a wait that is
@@ -1500,11 +1500,16 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            (GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner()), true)
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    GLOBAL_TABLE_STATS[STAT_FIRST].fetch_add(1, Ordering::Relaxed);
+    // Counted as per-block mode counts it: a waiter that finds the block
+    // written by the thread it waited for binds the address alone (the
+    // function checks the byte itself, so it runs here unchanged).
+    if !waited || !block_written(index) {
+        GLOBAL_TABLE_STATS[STAT_FIRST].fetch_add(1, Ordering::Relaxed);
+    }
     GLOBAL_TABLE_HOLDING.store(index + 1, Ordering::Relaxed);
     // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
     // are kept from the draws being translated until it ends. Under the lock
@@ -1562,6 +1567,8 @@ thread_local! {
     /// block's rewrite, let go when the outer rewrite ends.
     static GLOBAL_TABLE_NESTED: std::cell::RefCell<Vec<std::sync::MutexGuard<'static, ()>>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-block mode: the blocks whose locks this thread holds, a bit each.
+    static GLOBAL_TABLE_HELD_BLOCKS: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
 }
 
 fn lock_block(index: usize) -> std::sync::MutexGuard<'static, ()> {
@@ -1587,6 +1594,7 @@ fn per_block_bind(original: extern "system" fn(u64, u64) -> u64, context: u64, b
         return original(context, block);
     }
     GLOBAL_TABLE_STATS[STAT_FIRST].fetch_add(1, Ordering::Relaxed);
+    GLOBAL_TABLE_HELD_BLOCKS.set(1 << (index % BLOCK_LOCKS));
     let drained = larp_hle::thin_drain();
     GLOBAL_TABLE_INSIDE.set(true);
     let result = original(context, block);
@@ -1594,6 +1602,7 @@ fn per_block_bind(original: extern "system" fn(u64, u64) -> u64, context: u64, b
     // Tables' locks first (taken last), then nested blocks', then this one's.
     drop(drained);
     GLOBAL_TABLE_NESTED.with_borrow_mut(Vec::clear);
+    GLOBAL_TABLE_HELD_BLOCKS.set(0);
     drop(held);
     report_global_table_stats();
     result
@@ -1601,33 +1610,42 @@ fn per_block_bind(original: extern "system" fn(u64, u64) -> u64, context: u64, b
 
 /// A bind of a block not yet written, inside another block's rewrite on
 /// this thread. With the single lock, nothing more to take. With a lock per
-/// block, the inner block's lock is taken only if free at once; if another
-/// thread is rewriting that block, this rewrite of it takes the tables'
-/// locks without waiting either, so two threads each inside a block the
-/// other's setter binds cannot wait on each other. The cost there is the
-/// title's own behaviour for that table that frame (two rewrites at once).
+/// block, the inner block's lock is taken only if it is free at once (or
+/// this thread holds it already); the rewrite then takes the tables' locks
+/// as usual. If another thread is rewriting that block, this rewrite of it
+/// takes no table locks at all (`larp_hle::thin_try_only`) and never waits
+/// on that thread. The cost there is the title's own behaviour for that
+/// table that frame: two rewrites at once, with draws free to read it
+/// mid-rewrite.
 fn nested_bind(original: extern "system" fn(u64, u64) -> u64, context: u64, block: u64, index: usize) -> u64 {
     GLOBAL_TABLE_STATS[STAT_NESTED].fetch_add(1, Ordering::Relaxed);
     if !per_block_locks() {
         return original(context, block);
     }
-    match GLOBAL_TABLE_BLOCK_LOCKS[index % BLOCK_LOCKS].try_lock() {
-        Ok(held) => {
-            GLOBAL_TABLE_NESTED.with_borrow_mut(|n| n.push(held));
-            original(context, block)
-        }
-        Err(std::sync::TryLockError::Poisoned(e)) => {
-            GLOBAL_TABLE_NESTED.with_borrow_mut(|n| n.push(e.into_inner()));
-            original(context, block)
-        }
-        Err(std::sync::TryLockError::WouldBlock) => {
-            GLOBAL_TABLE_STATS[STAT_NESTED_BUSY].fetch_add(1, Ordering::Relaxed);
-            let was = larp_hle::thin_try_only(true);
-            let result = original(context, block);
-            larp_hle::thin_try_only(was);
-            result
-        }
+    let bit = 1u128 << (index % BLOCK_LOCKS);
+    let ours = GLOBAL_TABLE_HELD_BLOCKS.get() & bit != 0
+        || match GLOBAL_TABLE_BLOCK_LOCKS[index % BLOCK_LOCKS].try_lock() {
+            Ok(held) => {
+                GLOBAL_TABLE_NESTED.with_borrow_mut(|n| n.push(held));
+                true
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                GLOBAL_TABLE_NESTED.with_borrow_mut(|n| n.push(e.into_inner()));
+                true
+            }
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        };
+    if ours {
+        GLOBAL_TABLE_HELD_BLOCKS.set(GLOBAL_TABLE_HELD_BLOCKS.get() | bit);
+    } else {
+        GLOBAL_TABLE_STATS[STAT_NESTED_BUSY].fetch_add(1, Ordering::Relaxed);
     }
+    // Under a busy block further out, this one's lock is still held here:
+    // its tables are locked as usual.
+    let was = larp_hle::thin_try_only(!ours);
+    let result = original(context, block);
+    larp_hle::thin_try_only(was);
+    result
 }
 
 /// Every 10 s at most: the first binds and their waits since the start.

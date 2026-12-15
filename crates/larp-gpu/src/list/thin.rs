@@ -1451,6 +1451,13 @@ pub(crate) fn for_external(this: This) -> This {
     if !is_front(this) {
         return this;
     }
+    if REWRITING.get() {
+        // Waiting for translation while holding tables' locks: with
+        // rewrites side by side (`LARP_GLOBAL_TABLE_LOCK=block`) two such
+        // waits could close a cycle through the translating threads.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("deferred lists: a list call not written down during a global table rewrite"));
+    }
     let recording = {
         let mut front = locked_front(this);
         front.hand_over();
@@ -1690,8 +1697,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
 /// Before the title rewrites a global block's table (once a frame): while the
 /// returned guard lives, each persistent table this thread writes is kept from
 /// the draws being translated, from its first write on ([`table_writing`]).
-/// The caller lets one rewrite run at a time (the front end's lock): a rewrite
-/// takes tables' locks in the order it writes them. (Waiting first for
+/// The caller runs one rewrite at a time (one lock), or with
+/// `LARP_GLOBAL_TABLE_LOCK=block` one per block. Either way a table's locks
+/// are taken only by the rewrite that owns it ([`OWNER`]). A rewrite takes
+/// tables' locks in the order it writes them. (Waiting first for
 /// everything handed over to be translated cost the title's threads ~119 ms a
 /// frame at a heavy spot.)
 pub(crate) fn drain() -> Option<Rewriting> {
@@ -1713,6 +1722,25 @@ const TABLES: usize = 128;
 struct Shard(std::sync::RwLock<()>);
 const SHARDS: usize = MOST_THREADS + 1;
 static LOCKS: [[Shard; SHARDS]; TABLES] = [const { [const { Shard(std::sync::RwLock::new(())) }; SHARDS] }; TABLES];
+
+/// Per persistent table, the rewrite holding its locks: this thread's tag
+/// ([`rewrite_tag`]), or 0 for none. A rewrite takes a table's locks only
+/// after claiming it here. If another rewrite owns the table, it writes the
+/// table without them. Two rewrites then never wait on each other's locks,
+/// whichever tables each one writes. A rewrite of one block may write
+/// another block's table (any write in a rewrite meets [`table_writing`]
+/// through `tablefill::will_write`). Without this, two rewrites side by
+/// side (`LARP_GLOBAL_TABLE_LOCK=block`) could each hold a table the other
+/// is about to write.
+static OWNER: [std::sync::atomic::AtomicUsize; TABLES] = [const { std::sync::atomic::AtomicUsize::new(0) }; TABLES];
+/// Tables a rewrite wrote without their locks because another rewrite owned them.
+static OWNED_ELSEWHERE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A tag for this thread that is never 0: the address of a thread-local.
+fn rewrite_tag() -> usize {
+    thread_local!(static TAG: u8 = const { 0 });
+    TAG.with(|t| std::ptr::from_ref(t) as usize)
+}
 
 /// The locks a table has in use: one for each translating thread and one for
 /// the others.
@@ -1758,7 +1786,14 @@ impl Rewriting {
 impl Drop for Rewriting {
     fn drop(&mut self) {
         REWRITING.set(false);
-        LOCKED.set(0);
+        // Ownership goes before the locks do. A rewrite that claims one of
+        // these tables now waits on the write locks still held here. This
+        // thread lets them go next and waits on nothing first.
+        let mut locked = LOCKED.replace(0);
+        while locked != 0 {
+            OWNER[locked.trailing_zeros() as usize].store(0, std::sync::atomic::Ordering::Release);
+            locked &= locked - 1;
+        }
         HELD.with_borrow_mut(Vec::clear);
     }
 }
@@ -1779,9 +1814,25 @@ pub(crate) fn table_writing(i: u32) {
     let table = i as usize % TABLES;
     if !REWRITING.get() || LOCKED.get() >> table & 1 != 0 || TRY_ONLY.get() {
         // TRY_ONLY: a nested rewrite of a block another thread holds takes no
-        // table lock at all. A table's locks are then only ever held by the
-        // holder of its block's lock, so no two rewriters can wait on each
-        // other (draws may read this table mid-rewrite for that frame).
+        // table lock at all (draws may read this table mid-rewrite for that
+        // frame). [`OWNER`] alone already keeps rewriters from waiting on
+        // each other; this also keeps such a rewrite out of the owner's way.
+        return;
+    }
+    if OWNER[table]
+        .compare_exchange(0, rewrite_tag(), std::sync::atomic::Ordering::Acquire, std::sync::atomic::Ordering::Relaxed)
+        .is_err()
+    {
+        // Another rewrite holds this table's locks: writing it without them
+        // keeps the two rewrites from waiting on each other.
+        let n = OWNED_ELSEWHERE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                table = i,
+                times = n,
+                "deferred lists: a rewrite wrote a table another rewrite held, without its locks"
+            );
+        }
         return;
     }
     HELD.with_borrow_mut(|held| {
@@ -3441,6 +3492,33 @@ mod table_lock_tests {
         assert!(!free(6) && !free(9));
         drop(rewrite);
         assert!(free(6) && free(9) && !rewriting());
+    }
+
+    #[test]
+    fn a_rewrite_never_waits_on_a_table_another_rewrite_owns() {
+        const OWNED: usize = 41;
+        const OTHER: usize = 42;
+        let rewrite = Rewriting::begin();
+        table_writing(OWNED as u32);
+        assert!(!free(OWNED));
+        // A second rewrite on another thread, as with a lock per block: it
+        // writes the owned table without waiting and takes the other one.
+        std::thread::spawn(|| {
+            let rewrite = Rewriting::begin();
+            table_writing(OWNED as u32);
+            table_writing(OTHER as u32);
+            assert!(!free(OTHER));
+            assert_eq!(LOCKED.get(), 1u128 << OTHER);
+            drop(rewrite);
+            assert!(free(OTHER));
+        })
+        .join()
+        .unwrap();
+        assert!(!free(OWNED));
+        assert_eq!(OWNER[OTHER].load(std::sync::atomic::Ordering::Relaxed), 0);
+        drop(rewrite);
+        assert!(free(OWNED));
+        assert_eq!(OWNER[OWNED].load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }
 
