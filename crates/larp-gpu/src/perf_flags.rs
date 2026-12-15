@@ -76,7 +76,26 @@ pub(crate) fn upload_heap_retain() -> bool {
 /// (`crate::pipeline::manifest`): none changes a pipeline.
 #[cfg(test)]
 pub(crate) const VODKA_SWITCHES: &[&str] =
-    &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW, SINGLES_AT_ONCE, PRIORITY_CACHE, HEAP_PASS_NOWAIT, LPT_FIXED_PRIORITY];
+    &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW, SINGLES_AT_ONCE, PRIORITY_CACHE, HEAP_PASS_NOWAIT, LPT_FIXED_PRIORITY, NO_CONST_POOL];
+
+const NO_CONST_POOL: &str = "VODKA_NO_CONST_POOL";
+
+/// `VODKA_NO_CONST_POOL=1`, a test of flicker (default off): each title
+/// list keeps one device-local buffer of 1 MiB of its own for its copies of
+/// constants on the card (`HostList::card_constants`), made at its first
+/// copy, reused from its start at every reset and let go only with the list,
+/// as before 0.7.2; past 1 MiB a list's copies fall back as they did then.
+/// Off: the slabs are taken from and returned to the shared spare pool
+/// (`CardConstPool`) at each reset. Read once.
+#[inline]
+pub(crate) fn no_const_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(NO_CONST_POOL).ok().as_deref());
+        tracing::info!(on, "perf: a constants buffer of its own per list, no shared slabs ({NO_CONST_POOL})");
+        on
+    })
+}
 
 const HEAP_PASS_NOWAIT: &str = "VODKA_HEAP_PASS_NOWAIT";
 

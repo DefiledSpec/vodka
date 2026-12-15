@@ -3579,6 +3579,10 @@ fn return_card_constants(constants: &Mutex<CardConstants>) {
         let mut active = constants.lock().unwrap_or_else(|e| e.into_inner());
         active.used = 0;
         active.readable = false;
+        if crate::perf_flags::no_const_pool() {
+            // `VODKA_NO_CONST_POOL`: the list keeps its buffer (pre-0.7.2).
+            return;
+        }
         std::mem::take(&mut active.slabs)
     };
     if !slabs.is_empty() {
@@ -3598,6 +3602,9 @@ struct CardConstants {
 
 impl CardConstants {
     fn alloc(&mut self, host: &Host, room: u64) -> Option<(&ID3D12Resource, u64, bool)> {
+        if crate::perf_flags::no_const_pool() {
+            return self.alloc_own(host, room);
+        }
         if let Some((_, cap)) = self.slabs.last()
             && self.used + room <= *cap
         {
@@ -3618,6 +3625,27 @@ impl CardConstants {
         self.used = room;
         self.readable = false;
         Some((&self.slabs.last()?.0, 0, false))
+    }
+
+    /// `VODKA_NO_CONST_POOL` (`crate::perf_flags::no_const_pool`): the
+    /// pre-0.7.2 path. One buffer of [`CARD_CONST_FULL`] made for this list
+    /// alone at its first copy (never from [`CARD_CONST_SPARE`]), kept
+    /// across resets ([`return_card_constants`] only rewinds it) and let go
+    /// with the list; `None` when it is full, as then.
+    fn alloc_own(&mut self, host: &Host, room: u64) -> Option<(&ID3D12Resource, u64, bool)> {
+        if self.slabs.is_empty() {
+            let buffer = host.uav_buffer(Pool::Bind, CARD_CONST_FULL)?;
+            name(&buffer, || "list constants on the card".into());
+            self.slabs.push((buffer, CARD_CONST_FULL));
+            (self.used, self.readable) = (0, false);
+        }
+        let (buffer, cap) = self.slabs.first()?;
+        if self.used + room > *cap {
+            return None;
+        }
+        let at = self.used;
+        self.used += room;
+        Some((buffer, at, self.readable))
     }
 }
 
