@@ -3606,14 +3606,14 @@ mod upload_tests {
         let this: This = (&raw mut *list).cast_const().cast();
 
         // Alternate binding A -> B -> A -> B and verify COM ref deduplication.
-        list.thin.begin(0, dummy_a);
+        list.thin.get_mut().unwrap().begin(0, dummy_a);
         super::set_pipeline(this, dummy_b);
         super::set_pipeline(this, dummy_a);
         super::set_pipeline(this, dummy_b);
         super::set_pipeline(this, dummy_a);
         super::set_pipeline(this, dummy_b);
 
-        assert_eq!(list.thin.refs.len(), 2, "alternating COM binds must be deduplicated");
+        assert_eq!(list.thin.get_mut().unwrap().refs.len(), 2, "alternating COM binds must be deduplicated");
 
         // Simulate the title releasing its own references while the recording is live.
         let _ = dummy_release(dummy_a);
@@ -3621,7 +3621,7 @@ mod upload_tests {
         assert!(!dropped_a.load(Ordering::SeqCst), "recording must keep COM object A alive");
         assert!(!dropped_b.load(Ordering::SeqCst), "recording must keep COM object B alive");
 
-        list.thin.leave();
+        list.thin.get_mut().unwrap().leave();
         assert!(dropped_a.load(Ordering::SeqCst), "pinned COM object A must be released when recording ends");
         assert!(dropped_b.load(Ordering::SeqCst), "pinned COM object B must be released when recording ends");
     }
