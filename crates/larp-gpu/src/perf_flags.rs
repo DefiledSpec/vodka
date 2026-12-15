@@ -76,7 +76,26 @@ pub(crate) fn upload_heap_retain() -> bool {
 /// (`crate::pipeline::manifest`): none changes a pipeline.
 #[cfg(test)]
 pub(crate) const VODKA_SWITCHES: &[&str] =
-    &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW, SINGLES_AT_ONCE, PRIORITY_CACHE, HEAP_PASS_NOWAIT, LPT_FIXED_PRIORITY, NO_CONST_POOL];
+    &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW, SINGLES_AT_ONCE, PRIORITY_CACHE, HEAP_PASS_NOWAIT, LPT_FIXED_PRIORITY, NO_CONST_POOL, RT_REFIT];
+
+const RT_REFIT: &str = "VODKA_RT_REFIT";
+
+/// `VODKA_RT_REFIT=1`, a test of GPU time (default off): a bottom level the
+/// title builds in full again at the same address, with the same layout, is
+/// updated in place from the structure standing there instead
+/// (`PERFORM_UPDATE`, `crate::rt`), and every bottom level the title builds
+/// without compaction is built (and sized at its prebuild) with
+/// `ALLOW_UPDATE` so it can be. One in every few of such rebuilds is still
+/// made in full. Off: every build is made as the title asks. Read once.
+#[inline]
+pub(crate) fn rt_refit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(RT_REFIT).ok().as_deref());
+        tracing::info!(on, "perf: same-layout BLAS rebuilds made as in-place updates ({RT_REFIT})");
+        on
+    })
+}
 
 const NO_CONST_POOL: &str = "VODKA_NO_CONST_POOL";
 
