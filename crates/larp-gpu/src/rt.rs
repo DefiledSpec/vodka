@@ -751,6 +751,136 @@ static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
 static C: [AtomicU64; C_PREBUILD_ZERO + Refusal::ALL.len()] = [const { AtomicU64::new(0) }; C_PREBUILD_ZERO + Refusal::ALL.len()];
 
+// ---- the always-on `rt builds:` line ----
+
+/// Builds published ([`publish_builds`]), counted in every build (not only diagnostics) for
+/// the `rt builds:` info line ([`build_line`]), apart from [`C`] (which the diagnostics report
+/// empties). Bottom levels: full builds made (`blas_full`), updates the title asked for
+/// (`blas_update`), full builds asked for made as updates by the host (`blas_refit`,
+/// `VODKA_RT_REFIT`), rehydrates; rebuilds (`blas_rebuilds`: full builds asked for, made in
+/// full or as refits, where a structure already stood at the same title address) and of them
+/// those whose layout (level, geometry count, types, flags, formats, counts, transforms) is
+/// the standing one's, so that an update could have been made; triangles of all bottom-level
+/// builds, of those made in full. Top levels: full builds, updates, rebuilds over a standing
+/// one, instances. Bytes of the structures built, copies (clones and compactions), updates the
+/// title asked for made as full builds (no compatible structure stood), same-layout rebuilds
+/// the refit switch (on) made in full (every eighth, or a guard of [`refit_promotable`]).
+const S_BLAS_FULL: usize = 0;
+const S_BLAS_UPDATE: usize = 1;
+const S_BLAS_REFIT: usize = 2;
+const S_BLAS_REHYDRATE: usize = 3;
+const S_BLAS_EXISTING: usize = 4;
+const S_BLAS_SAME: usize = 5;
+const S_BLAS_TRIS: usize = 6;
+const S_BLAS_FULL_TRIS: usize = 7;
+const S_TLAS_FULL: usize = 8;
+const S_TLAS_UPDATE: usize = 9;
+const S_TLAS_EXISTING: usize = 10;
+const S_INSTANCES: usize = 11;
+const S_BYTES: usize = 12;
+const S_COPIES: usize = 13;
+const S_UPDATE_FALLBACK: usize = 14;
+const S_REFIT_PASSED: usize = 15;
+static S: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// What [`publish_builds`] adds to [`S`] for one build, decided where the build is accepted.
+#[derive(Clone, Copy, Default)]
+struct BuildStat {
+    /// Triangles of a bottom level, instances of a top level.
+    prims: u64,
+    rehydrate: bool,
+    /// A full build was asked for where a structure stood at the same title address.
+    existing: bool,
+    /// ... and its layout is the standing structure's.
+    same_layout: bool,
+    /// A full build asked for, made as an update by the host (`VODKA_RT_REFIT`).
+    refit: bool,
+}
+
+impl BuildStat {
+    fn count(self, top: bool, updating: bool, bytes: u64) {
+        let add = |i: usize, n: u64| {
+            if n != 0 {
+                S[i].fetch_add(n, Ordering::Relaxed);
+            }
+        };
+        if top {
+            add(if updating { S_TLAS_UPDATE } else { S_TLAS_FULL }, 1);
+            add(S_INSTANCES, self.prims);
+        } else {
+            let kind = match (self.rehydrate, self.refit, updating) {
+                (true, ..) => S_BLAS_REHYDRATE,
+                (_, true, _) => S_BLAS_REFIT,
+                (_, _, true) => S_BLAS_UPDATE,
+                _ => S_BLAS_FULL,
+            };
+            add(kind, 1);
+            add(S_BLAS_TRIS, self.prims);
+            if !updating {
+                add(S_BLAS_FULL_TRIS, self.prims);
+            }
+        }
+        add(if top { S_TLAS_EXISTING } else { S_BLAS_EXISTING }, u64::from(self.existing));
+        add(S_BLAS_SAME, u64::from(self.same_layout && !top));
+        add(S_REFIT_PASSED, u64::from(self.same_layout && !top && !self.refit && crate::perf_flags::rt_refit()));
+        add(S_BYTES, bytes);
+    }
+}
+
+/// The `rt builds:` info line, at most once in about ten seconds (called by the frame meter's
+/// five-second lines): what [`S`] counted since the line before, per title frame
+/// (`crate::frame::current`). Nothing while host ray tracing is not running and nothing was
+/// counted. The first call starts the count.
+pub(crate) fn build_line() {
+    static SINCE: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let frame = crate::frame::current();
+    let Some((then, then_frame)) = *since else {
+        *since = Some((now, frame));
+        S.iter().for_each(|c| c.store(0, Ordering::Relaxed));
+        return;
+    };
+    let secs = now.duration_since(then).as_secs_f64();
+    if secs < 9.5 {
+        return;
+    }
+    *since = Some((now, frame));
+    drop(since);
+    let s: [u64; 16] = std::array::from_fn(|i| S[i].swap(0, Ordering::Relaxed));
+    if made().is_none() && s.iter().all(|&v| v == 0) {
+        return;
+    }
+    let frames = frame.saturating_sub(then_frame);
+    let per = |i: usize| s[i] as f64 / frames.max(1) as f64;
+    let blas = s[S_BLAS_FULL] + s[S_BLAS_UPDATE] + s[S_BLAS_REFIT] + s[S_BLAS_REHYDRATE];
+    tracing::info!(
+        "rt builds: secs={secs:.1} frames={frames} per frame: blas={:.2} blas_full={:.2} blas_update={:.2} \
+         blas_refit={:.2} blas_rehydrate={:.2} blas_rebuilds={:.2} blas_rebuilds_same_layout={:.2} \
+         blas_tris={:.0} blas_full_tris={:.0} tlas={:.2} tlas_full={:.2} tlas_update={:.2} tlas_rebuilds={:.2} \
+         instances={:.0} built_mb={:.2} copies={:.2} update_fallback={:.2} refit_passed={:.2} refit={}",
+        blas as f64 / frames.max(1) as f64,
+        per(S_BLAS_FULL),
+        per(S_BLAS_UPDATE),
+        per(S_BLAS_REFIT),
+        per(S_BLAS_REHYDRATE),
+        per(S_BLAS_EXISTING),
+        per(S_BLAS_SAME),
+        per(S_BLAS_TRIS),
+        per(S_BLAS_FULL_TRIS),
+        per(S_TLAS_FULL) + per(S_TLAS_UPDATE),
+        per(S_TLAS_FULL),
+        per(S_TLAS_UPDATE),
+        per(S_TLAS_EXISTING),
+        per(S_INSTANCES),
+        per(S_BYTES) / (1u64 << 20) as f64,
+        per(S_COPIES),
+        per(S_UPDATE_FALLBACK),
+        per(S_REFIT_PASSED),
+        u8::from(crate::perf_flags::rt_refit()),
+    );
+}
+
 /// Per program of the site table (`larp_shader::emit::sites::program`): its structure
 /// views bound to a host top level, to the empty one, its dispatches dropped before the host
 /// side was ready, and its dispatches bound with its walks.
@@ -899,6 +1029,11 @@ struct Structure {
     refitted: bool,
     /// An updated structure: where its newest update's compacted size is written.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// Full builds the title asked for made as updates of this structure in a row by the
+    /// host (`VODKA_RT_REFIT`, [`refit_promotable`]); 0 after any other build.
+    host_refits: u32,
+    /// A bottom level: its build's [`Job::index_sig`] (where its indices were in title memory).
+    index_sig: u64,
 }
 
 impl Structure {
@@ -3293,6 +3428,9 @@ struct Job {
     info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
     /// The same layout signature is used at placement and when recording.
     geom_sig: u64,
+    /// Bottom level: a hash of where each geometry's indices are in title memory, which the
+    /// host's refits (`VODKA_RT_REFIT`) require the same as the standing structure's.
+    index_sig: u64,
     /// Rehydrates and oversized bottom levels use a slab. Other builds
     /// retain the exact range checked by [`placed`] until recording.
     placement: Placement,
@@ -3340,6 +3478,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let posts = post_asks(d);
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
+            // As the prebuild sized it (`VODKA_RT_REFIT`).
+            job.flags = refit_flags(job.top, job.flags);
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
@@ -3701,6 +3841,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compacted,
                 refitted: from.refitted,
                 updated,
+                host_refits: from.host_refits,
+                index_sig: from.index_sig,
             });
         }
         l.hold(Box::new(access));
@@ -3761,6 +3903,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
         }
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
+        S[S_COPIES].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if top {
             with(&TOPS, |m| {
@@ -3805,6 +3948,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         geom_sig: 0,
+        index_sig: 0,
         placement: Placement::Slab,
         scratch: None,
         posts: Vec::new(),
@@ -3845,7 +3989,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     let mut copies = Vec::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
-            Ok((g, decode, positions, transform, seen)) => {
+            Ok((g, decode, positions, transform, seen, ib)) => {
+                job.index_sig = job.index_sig.rotate_left(7) ^ ib.wrapping_mul(0x9E37_79B9_7F4A_7C15);
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
                 }
@@ -4090,6 +4235,89 @@ fn resolved_build_flags(
     // Preserve the old policy elsewhere. NVIDIA can hang (Xid 109 /
     // CardWait) on the flag or its compacted-size query during an update.
     if amd { flags } else { flags & !ALLOW_COMPACTION }
+}
+
+/// Full builds the title asks for of one bottom level that the host makes as updates in a row
+/// (`VODKA_RT_REFIT`) before it makes the next in full again: a deforming mesh's tree is made
+/// anew every eighth build at least, so an update's looser tree does not drift for long.
+const REFITS_IN_A_ROW: u32 = 7;
+
+/// `VODKA_RT_REFIT`: a bottom level the title builds without compaction is built, and sized at
+/// its prebuild ([`prebuild`]), with `ALLOW_UPDATE`, so that a full build asked for again can
+/// be made as an update ([`refit_promotable`]). The prebuild and the build make the same
+/// change, so the title's ranges and scratch are sized for what is built. Compacted ones are
+/// left alone: their compacted copies would grow, and the title's fixed slots for them may
+/// not (#66). Off: the title's flags.
+fn refit_flags(top: bool, flags: u32) -> u32 {
+    if !top && flags & ALLOW_COMPACTION == 0 && crate::perf_flags::rt_refit() { flags | ALLOW_UPDATE } else { flags }
+}
+
+/// Whether a full build asked for (`flags`, layout `geom_sig`) of a bottom level may be made
+/// as an update of the structure standing at its address (`standing`, [`Structure::update_source`],
+/// made as an update by the host `host_refits` times in a row): D3D12's rules for an update
+/// (the source built with `ALLOW_UPDATE`, the same flags, the same geometry count, types,
+/// flags, formats, vertex and index counts and transforms present, [`update_compatible`]),
+/// neither with compaction (a compacted size asked for, a compacted source), and not the
+/// build that ends a run of [`REFITS_IN_A_ROW`].
+fn refit_compatible(top: bool, flags: u32, geom_sig: u64, standing: (bool, bool, u32, u64), host_refits: u32) -> bool {
+    !top
+        && flags & (PERFORM_UPDATE | ALLOW_COMPACTION) == 0
+        && flags & ALLOW_UPDATE != 0
+        && standing.2 & ALLOW_COMPACTION == 0
+        && update_compatible(standing, top, flags | PERFORM_UPDATE, geom_sig)
+        && host_refits < REFITS_IN_A_ROW
+}
+
+/// `VODKA_RT_REFIT`: whether `job`, a full build of a bottom level the title asked for, is
+/// made as an update in place of `standing`, the structure at its address that the list's
+/// builds follow (the caller's check: its build recorded on a list submitted before, or
+/// earlier on this list behind the builds' UAV barrier, never one of the same batch). Besides
+/// [`refit_compatible`]: the same title index buffers as `standing`'s build (the same mesh, not
+/// another of the same counts in the same range); no compacted size asked for; the placement [`built`] made for a full
+/// build is where `standing` lies (an update is in place); and the scratch the title gave it,
+/// sized for a full build, holds an update's.
+fn refit_promotable(job: &Job, standing: &Structure) -> bool {
+    if !crate::perf_flags::rt_refit()
+        || !job.posts.is_empty()
+        || job.index_sig != standing.index_sig
+        || !refit_compatible(job.top, job.flags, job.geom_sig, standing.update_source(), standing.host_refits)
+    {
+        return false;
+    }
+    let in_place = match &job.placement {
+        Placement::Block { .. } => standing.lease.is_none() && standing.gpu == job.dest,
+        Placement::Slab => standing.lease.as_ref().is_some_and(|l| l.gpu == standing.gpu),
+    };
+    in_place && job.scratch.is_some_and(|(_, range)| range >= job.info.UpdateScratchDataSizeInBytes)
+}
+
+#[cfg(test)]
+mod refit_tests {
+    use super::{ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, REFITS_IN_A_ROW, refit_compatible};
+
+    #[test]
+    fn only_a_same_layout_updatable_uncompacted_bottom_level_is_refit() {
+        let fast_build = 4;
+        let flags = ALLOW_UPDATE | fast_build;
+        let standing = (false, true, flags, 77);
+        assert!(refit_compatible(false, flags, 77, standing, 0));
+        assert!(refit_compatible(false, flags, 77, standing, REFITS_IN_A_ROW - 1));
+        // Every eighth rebuild in a row is made in full.
+        assert!(!refit_compatible(false, flags, 77, standing, REFITS_IN_A_ROW));
+        // Top levels, other layouts, other flags, and a title update are not.
+        assert!(!refit_compatible(true, flags, 77, (true, true, flags, 77), 0));
+        assert!(!refit_compatible(false, flags, 78, standing, 0));
+        assert!(!refit_compatible(false, ALLOW_UPDATE, 77, standing, 0));
+        assert!(!refit_compatible(false, flags | PERFORM_UPDATE, 77, standing, 0));
+        // D3D12: the source must have been built with ALLOW_UPDATE, so must the request.
+        assert!(!refit_compatible(false, flags, 77, (false, false, fast_build, 77), 0));
+        assert!(!refit_compatible(false, fast_build, 77, (false, false, fast_build, 77), 0));
+        // Compaction on either side is left to the title.
+        assert!(!refit_compatible(false, flags | ALLOW_COMPACTION, 77, (false, true, flags | ALLOW_COMPACTION, 77), 0));
+        assert!(!refit_compatible(false, flags, 77, (false, true, flags | ALLOW_COMPACTION, 77), 0));
+        // A standing top level of the same signature.
+        assert!(!refit_compatible(false, flags, 77, (true, true, flags, 77), 0));
+    }
 }
 
 /// An update inherits eligibility for a later COMPACT copy (#66), even if
@@ -4354,7 +4582,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        let inputs = host_inputs(h.top, refit_flags(h.top, h.flags), h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
@@ -4398,6 +4626,7 @@ fn geometry(
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
         Seen,
+        u64,
     ),
     Refusal,
 > {
@@ -4501,7 +4730,7 @@ fn geometry(
     };
     #[cfg(not(feature = "diagnostics"))]
     let seen = ();
-    Ok((desc, decode, positions, transform_bytes, seen))
+    Ok((desc, decode, positions, transform_bytes, seen, ib))
 }
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
@@ -4721,6 +4950,8 @@ struct AcceptedBuild<'p> {
     keep_whole: bool,
     updating: bool,
     counter: usize,
+    /// What the `rt builds:` line counts of it ([`S`]).
+    stat: BuildStat,
     desc: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
     /// Its record; `compactable`, `compacted` and `updated` are set at publication from
     /// the standing record then.
@@ -4821,6 +5052,7 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
             b.structure.compactable = compactable_after_build(b.structure.build_flags, b.updating, prev_compactable);
             b.structure.compacted = compacted;
             b.structure.updated = updated;
+            b.stat.count(b.structure.top, b.updating, b.structure.size);
             into.recording.put(m, b.dest, into.list, b.structure);
             into.descs.push((b.desc, b.k, at));
             C[b.counter].fetch_add(1, Ordering::Relaxed);
@@ -4988,10 +5220,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // lock per batch ([`publish_builds`]), not one per job.
         let mut accepted: Vec<AcceptedBuild<'_>> = Vec::with_capacity(jobs.len());
         let mut dests = DestBatch::default();
-        // Every job's standing generation, under one MAP read lock.
-        let snapshot: Vec<Option<Arc<Generation>>> = {
+        // Every job's standing generation, under one MAP read lock, and whether every
+        // pending writer of it is this list (`VODKA_RT_REFIT` updates only a structure whose
+        // build a list submitted before, or this list before this batch, has recorded).
+        let (snapshot, ordered): (Vec<Option<Arc<Generation>>>, Vec<bool>) = {
             let guard = map_read();
-            jobs.iter().map(|j| guard.as_ref().and_then(|m| m.get(&j.dest)).and_then(|v| v.latest().cloned())).collect()
+            jobs.iter()
+                .map(|j| {
+                    let v = guard.as_ref().and_then(|m| m.get(&j.dest));
+                    (v.and_then(|v| v.latest().cloned()), v.is_some_and(|v| v.pending.iter().all(|p| p.list == l.id())))
+                })
+                .unzip()
         };
         let mut published_into = PublishedInto {
             list: l.id(),
@@ -5010,7 +5249,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // Re-resolve after placement. Do not hold the map across host calls.
             // A destination already in this batch is read again once the
             // builds before it are published.
-            let previous = if dests.repeat(job.dest) {
+            let repeat = dests.repeat(job.dest);
+            let previous = if repeat {
                 publish_builds(&mut accepted, &mut published_into, &mut access);
                 current(job.dest)
             } else {
@@ -5019,10 +5259,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let (source, was_compactable, old_lease) = previous.as_ref()
                 .map_or((None, false, None), |s| (Some(s.update_source()), s.compactable, s.lease.clone()));
             let geom_sig = job.geom_sig;
-            let flags = resolved_build_flags(job.flags, source, job.top, geom_sig, amd);
+            // `VODKA_RT_REFIT`: a full build asked for made as an update of the standing one.
+            let refit = !rehydrate
+                && !repeat
+                && ordered[k]
+                && previous.as_ref().is_some_and(|s| refit_promotable(job, s));
+            let asked = if refit { job.flags | PERFORM_UPDATE } else { job.flags };
+            let flags = resolved_build_flags(asked, source, job.top, geom_sig, amd);
             let updating = flags & PERFORM_UPDATE != 0;
+            let refit = refit && updating;
             if job.flags & PERFORM_UPDATE != 0 && !updating {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
+                S[S_UPDATE_FALLBACK].fetch_add(1, Ordering::Relaxed);
             }
             let need = job.scratch_size(updating);
             // The title's scratch (a host address), or `None`: a range of
@@ -5127,6 +5375,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (_, _, true) => C_UPDATES,
                 _ => C_BUILDS,
             };
+            // A full build asked for over a standing structure (a rehydrate is counted apart).
+            let existing = !rehydrate && job.flags & PERFORM_UPDATE == 0 && previous.is_some();
+            let stat = BuildStat {
+                prims: if job.top {
+                    u64::from(job.count)
+                } else {
+                    job.geometries.iter().map(|g| u64::from(triangles_of(g))).sum()
+                },
+                rehydrate,
+                existing,
+                same_layout: existing && previous.as_ref().is_some_and(|s| s.top == job.top && s.geom_sig == geom_sig),
+                refit,
+            };
+            let host_refits = if refit { previous.as_ref().map_or(0, |s| s.host_refits) + 1 } else { 0 };
             accepted.push(AcceptedBuild {
                 k,
                 dest: job.dest,
@@ -5137,6 +5399,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 keep_whole,
                 updating,
                 counter,
+                stat,
                 desc: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
                     Inputs: inputs,
@@ -5160,6 +5423,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compacted: None,
                     refitted: updating,
                     updated: None,
+                    host_refits,
+                    index_sig: job.index_sig,
                 },
             });
         }
@@ -8030,6 +8295,8 @@ mod cpu_overhaul_tests {
             compacted: None,
             refitted: false,
             updated: None,
+            host_refits: 0,
+            index_sig: 0,
         }
     }
 
@@ -8045,6 +8312,7 @@ mod cpu_overhaul_tests {
             keep_whole: false,
             updating: false,
             counter: super::C_BUILDS,
+            stat: Default::default(),
             desc: Default::default(),
             structure: structure(resource, dest, false),
         }
