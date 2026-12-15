@@ -75,7 +75,39 @@ pub(crate) fn upload_heap_retain() -> bool {
 /// keeps them out of the pipeline warm manifest's identity
 /// (`crate::pipeline::manifest`): none changes a pipeline.
 #[cfg(test)]
-pub(crate) const VODKA_SWITCHES: &[&str] = &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW, SINGLES_AT_ONCE, PRIORITY_CACHE];
+pub(crate) const VODKA_SWITCHES: &[&str] =
+    &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW, SINGLES_AT_ONCE, PRIORITY_CACHE, HEAP_PASS_NOWAIT];
+
+const HEAP_PASS_NOWAIT: &str = "VODKA_HEAP_PASS_NOWAIT";
+
+/// `VODKA_HEAP_PASS_NOWAIT=1`, a test of frame rate against stale data: a
+/// list that finds the heap's buffer-view pass running on another thread
+/// (`crate::draw::State::heap_buffers`) does not wait for it and goes on as
+/// a list after the pass does, with the views and bytes as they are
+/// (possibly last frame's). Default off (`1`/`on`/`true`/`yes` turn it on;
+/// unset or anything else: every such list waits, as before). Read once.
+#[inline]
+pub(crate) fn heap_pass_nowait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var(HEAP_PASS_NOWAIT).ok();
+        let on = opt_in(value.as_deref());
+        tracing::info!(
+            on,
+            value = value.as_deref().unwrap_or(""),
+            "perf: lists go on without waiting for a running heap buffer-view pass ({HEAP_PASS_NOWAIT})"
+        );
+        on
+    })
+}
+
+/// Whether a default-off switch's value turns it on: `1`, `on`, `true` or
+/// `yes` (any case, trimmed).
+fn opt_in(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
 
 const PARK_CLOSE: &str = "VODKA_PARK_CLOSE";
 const FOLD_BARRIERS: &str = "VODKA_FOLD_BARRIERS";
@@ -235,6 +267,18 @@ mod tests {
         assert_eq!(of(Some("257"), 16), 16);
         assert_eq!(of(Some("-4"), 16), 16);
         assert_eq!(of(Some("lots"), 16), 16);
+    }
+
+    #[test]
+    fn opt_in_switches_are_off_unless_asked() {
+        use super::opt_in;
+        assert!(!opt_in(None));
+        for v in ["", "0", "off", "no", "false", "2", "nowait"] {
+            assert!(!opt_in(Some(v)), "{v:?} should leave it off");
+        }
+        for v in ["1", " 1\r\n", "on", "ON", "true", "Yes"] {
+            assert!(opt_in(Some(v)), "{v:?} should turn it on");
+        }
     }
 
     #[test]

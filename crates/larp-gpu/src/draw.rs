@@ -3130,6 +3130,109 @@ pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 /// their logs keep); in a diagnostics build, the sweep's share
 /// (`SWEEP_PASSES`).
 pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// The heap buffer-view pass ([`State::heap_buffers`]) and the lists that
+/// met it running, always counted (atomics only) and said every ten seconds
+/// or so by [`heap_pass_line`]: passes, their microseconds and the longest;
+/// lists that waited for a running pass, their microseconds and the longest
+/// wait; lists that went on without waiting (`VODKA_HEAP_PASS_NOWAIT`).
+static HEAP_PASS_TIMES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+const HP_PASSES: usize = 0;
+const HP_PASS_US: usize = 1;
+const HP_PASS_MAX: usize = 2;
+const HP_WAITS: usize = 3;
+const HP_WAIT_US: usize = 4;
+const HP_WAIT_MAX: usize = 5;
+const HP_WENT_ON: usize = 6;
+
+/// One frame's heap buffer-view pass, holding the lock every pass runs
+/// under ([`State::heap_buffers`]); the frame stamp is published at
+/// [`HeapPass::finish`], after the pass's descriptor updates and refresh
+/// requests (larp #5504).
+struct HeapPass<'a> {
+    completed: &'a AtomicU64,
+    stamp: u64,
+    started: std::time::Instant,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> HeapPass<'a> {
+    /// The pass for `frame`, or none: it has run (`completed`), or another
+    /// thread runs it now and `nowait` is set. Without `nowait` a thread
+    /// that finds it running waits for it, as before (the wait counted).
+    fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64, nowait: bool) -> Option<Self> {
+        let stamp = frame.saturating_add(1);
+        if completed.load(Ordering::Acquire) >= stamp {
+            return None;
+        }
+        // `try_lock` then `lock` takes the lock as `lock` alone did; the
+        // first try only tells a waiter from a thread that got it at once.
+        let guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if nowait => {
+                HEAP_PASS_TIMES[HP_WENT_ON].fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let waiting = std::time::Instant::now();
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let us = waiting.elapsed().as_micros() as u64;
+                HEAP_PASS_TIMES[HP_WAITS].fetch_add(1, Ordering::Relaxed);
+                HEAP_PASS_TIMES[HP_WAIT_US].fetch_add(us, Ordering::Relaxed);
+                HEAP_PASS_TIMES[HP_WAIT_MAX].fetch_max(us, Ordering::Relaxed);
+                guard
+            }
+        };
+        (completed.load(Ordering::Relaxed) < stamp).then(|| Self {
+            completed,
+            stamp,
+            started: std::time::Instant::now(),
+            _lock: guard,
+        })
+    }
+
+    fn finish(self) {
+        self.completed.store(self.stamp, Ordering::Release);
+        let us = self.started.elapsed().as_micros() as u64;
+        HEAP_PASS_TIMES[HP_PASSES].fetch_add(1, Ordering::Relaxed);
+        HEAP_PASS_TIMES[HP_PASS_US].fetch_add(us, Ordering::Relaxed);
+        HEAP_PASS_TIMES[HP_PASS_MAX].fetch_max(us, Ordering::Relaxed);
+    }
+}
+
+/// The `heap pass:` info line of [`HEAP_PASS_TIMES`], at most once in about
+/// ten seconds (called by the frame meter's five-second lines): the counts
+/// since the line before. The first call starts the count.
+pub(crate) fn heap_pass_line() {
+    static SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some(then) = *since else {
+        *since = Some(now);
+        HEAP_PASS_TIMES.iter().for_each(|c| c.store(0, Ordering::Relaxed));
+        return;
+    };
+    let secs = now.duration_since(then).as_secs_f64();
+    if secs < 9.5 {
+        return;
+    }
+    *since = Some(now);
+    drop(since);
+    let [passes, pass_us, pass_max, waits, wait_us, wait_max, went_on] =
+        std::array::from_fn(|i| HEAP_PASS_TIMES[i].swap(0, Ordering::Relaxed));
+    let ms = |us: u64| us as f64 / 1e3;
+    tracing::info!(
+        "heap pass: secs={secs:.1} passes={passes} pass_ms_sum={:.1} pass_ms_avg={:.2} pass_ms_max={:.2} waits={waits} \
+         wait_ms_sum={:.1} wait_ms_max={:.2} nowait_skips={went_on} nowait={}",
+        ms(pass_us),
+        if passes == 0 { 0.0 } else { ms(pass_us) / passes as f64 },
+        ms(pass_max),
+        ms(wait_us),
+        ms(wait_max),
+        u8::from(crate::perf_flags::heap_pass_nowait()),
+    );
+}
+
 /// What the sweep's looks found that none of the events had named
 /// ([`Picks::unheard`]): a view that had ended; a view whose memory has no
 /// copy any more; a copy where there was none; another copy; another range
@@ -6212,28 +6315,23 @@ impl State {
         // Publish the frame stamp only after all descriptor updates and refresh
         // requests are recorded so concurrent list recorders on the same frame
         // never skip the pass before refreshes are queued (larp #5504).
-        struct HeapPass<'a> {
-            completed: &'a AtomicU64,
-            stamp: u64,
-            _lock: std::sync::MutexGuard<'a, ()>,
-        }
-        impl<'a> HeapPass<'a> {
-            fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
-                let stamp = frame.saturating_add(1);
-                if completed.load(Ordering::Acquire) >= stamp {
-                    return None;
-                }
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
-            }
-            fn finish(self) {
-                self.completed.store(self.stamp, Ordering::Release);
-            }
-        }
+        // With `VODKA_HEAP_PASS_NOWAIT` a list that finds the pass running
+        // goes on as one after it does ([`HeapPass::begin`]). It holds what
+        // such a list holds: the strides table (kept above) and none of the
+        // pass's copies, which the list that runs the pass holds and
+        // [`Picks`] keeps from pass to pass. What its shader reads through
+        // the heap is what each slot's descriptor shows when the list runs,
+        // and a slot keeps the resource its descriptor views, retiring the
+        // one it replaces only once the submissions running then have
+        // finished (`HostHeap::keep`, `crate::host::retire`), whoever makes
+        // the slot. So it may read last frame's views and bytes (its
+        // refreshes queued on the pass's list, which may be sent after it),
+        // never a freed one.
         static FRAME: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
+        let nowait = crate::perf_flags::heap_pass_nowait();
+        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame, nowait) else {
             return Some(gpu);
         };
         let started = std::time::Instant::now();
@@ -13357,6 +13455,35 @@ mod picks_tests {
         assert_eq!(*reader[0].0, 1);
         drop(reader);
         assert_eq!(weak.strong_count(), 0, "the invalidated cache still owns the removed copy");
+    }
+}
+
+#[cfg(test)]
+mod heap_pass_tests {
+    use super::*;
+
+    #[test]
+    fn a_running_pass_is_waited_for_unless_nowait() {
+        let completed = AtomicU64::new(0);
+        let lock = std::sync::Mutex::new(());
+        let pass = HeapPass::begin(&completed, &lock, 5, false).expect("the first list runs frame 5's pass");
+        // While it runs, a list with nowait goes on at once.
+        std::thread::scope(|s| {
+            let went_on = s.spawn(|| HeapPass::begin(&completed, &lock, 5, true).is_none()).join().unwrap();
+            assert!(went_on);
+        });
+        // A list without it waits for the pass, then finds it done.
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| HeapPass::begin(&completed, &lock, 5, false).is_none());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!waiter.is_finished(), "the waiter waits for the running pass");
+            pass.finish();
+            assert!(waiter.join().unwrap());
+        });
+        assert_eq!(completed.load(Ordering::Relaxed), 6);
+        assert!(HeapPass::begin(&completed, &lock, 5, true).is_none());
+        HeapPass::begin(&completed, &lock, 6, true).expect("frame 6's pass runs").finish();
+        assert_eq!(completed.load(Ordering::Relaxed), 7);
     }
 }
 
