@@ -1135,6 +1135,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
+            {
+                use crate::barriers::totals;
+                totals::add([
+                    (totals::LEGACY_CALLS, 1),
+                    (totals::LEGACY_ENTRIES, barriers.len() as u64),
+                    (totals::LEGACY_HOST_CALLS, u64::from(!host.is_empty())),
+                    (totals::LEGACY_HOST_ENTRIES, host.len() as u64),
+                ]);
+            }
             if !host.is_empty() {
                 list.note_gpu_work();
                 list.bump_indirect_epoch();

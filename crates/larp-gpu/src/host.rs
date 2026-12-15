@@ -15955,6 +15955,9 @@ impl Meter {
         crate::hostmem::second();
         crate::heaps::second();
         crate::heapfeed::line(frames);
+        // Each second's frames; the `barriers:` line every ten seconds or so,
+        // as the `heap pass:` line below.
+        crate::barriers::totals::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
         presents_ahead_line();

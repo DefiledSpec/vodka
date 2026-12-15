@@ -1,0 +1,310 @@
+//! Always-on counts of the barriers the host is given and of where they
+//! come from, said once in about ten seconds as the `barriers:` info line,
+//! per frame ([`line`]). Measurement only: nothing here changes a barrier.
+//!
+//! A count is kept in the counting thread's own cells and added to the
+//! shared atomics every [`FLUSH_EVERY`] events (and when the thread ends),
+//! so the recording threads do not share a cache line per barrier call. A
+//! line may miss the last few events of a thread; they are in the next.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+// The host's enhanced `Barrier` calls (`super::record`,
+// `super::record_buffers`), every one the layer makes.
+/// `Barrier` calls.
+pub(crate) const CALLS: usize = 0;
+/// Calls with an entry whose SyncBefore or SyncAfter has ALL.
+pub(crate) const DRAIN_CALLS: usize = 1;
+/// Groups of global, texture and buffer barriers.
+pub(crate) const GROUPS_GLOBAL: usize = 2;
+pub(crate) const GROUPS_TEXTURE: usize = 3;
+pub(crate) const GROUPS_BUFFER: usize = 4;
+/// Global, texture and buffer barriers.
+pub(crate) const GLOBALS: usize = 5;
+pub(crate) const TEXTURES: usize = 6;
+pub(crate) const BUFFERS: usize = 7;
+/// Entries with ALL in SyncBefore or SyncAfter (full drains); with ALL in
+/// SyncBefore; with ALL in SyncAfter.
+pub(crate) const ALL_EITHER: usize = 8;
+pub(crate) const ALL_BEFORE: usize = 9;
+pub(crate) const ALL_AFTER: usize = 10;
+/// Global barriers ALL / COMMON to ALL / COMMON (`super::FULL`).
+pub(crate) const FULL_GLOBALS: usize = 11;
+// The title's enhanced `Barrier` calls (`super::title_groups`), as the
+// title passed them.
+/// Calls.
+pub(crate) const TITLE_CALLS: usize = 12;
+/// Groups of buffer barriers, of texture barriers, and the rest (global,
+/// of an unknown type, unreadable): each of the rest becomes `FULL`.
+pub(crate) const TITLE_GROUPS_BUFFER: usize = 13;
+pub(crate) const TITLE_GROUPS_TEXTURE: usize = 14;
+pub(crate) const TITLE_GROUPS_OTHER: usize = 15;
+/// Buffer and texture entries.
+pub(crate) const TITLE_BUFFERS: usize = 16;
+pub(crate) const TITLE_TEXTURES: usize = 17;
+/// Entries the title gave ALL in SyncBefore or SyncAfter.
+pub(crate) const TITLE_ASKED_ALL: usize = 18;
+/// Global barriers (one per buffer entry, deduplicated) and texture
+/// barriers the calls pass on.
+pub(crate) const TITLE_PASSED_GLOBALS: usize = 19;
+pub(crate) const TITLE_PASSED_TEXTURES: usize = 20;
+/// Buffer entries dropped (SyncBefore or SyncAfter NONE).
+pub(crate) const TITLE_DROPPED: usize = 21;
+/// Texture entries not passed: no host texture.
+pub(crate) const TITLE_NO_HOST: usize = 22;
+/// Kept globals widened for the clamp's read (`Read::widen`).
+pub(crate) const WIDENED_INDIRECT: usize = 23;
+/// Kept globals whose access pair D3D12 refuses, widened to COMMON
+/// (`Read::host_access`).
+pub(crate) const WIDENED_REFUSED: usize = 24;
+// Other sources of the host's barriers.
+/// The title's pipeline syncs (`super::sync_wait`): one `FULL` each.
+pub(crate) const SYNCS: usize = 25;
+/// Legacy-state transitions of title textures recorded as texture
+/// barriers SYNC_ALL to SYNC_ALL (`super::title_transition`).
+pub(crate) const LEGACY_TRANSITIONS: usize = 26;
+/// Waits of the layer's own (`super::wait`, `super::wait_for_copy`,
+/// `super::clamp_after`, `super::card_copy_before` / `_after`): entries.
+pub(crate) const HOST_WAITS: usize = 27;
+/// Texture barriers of the layer's own (`super::record_textures`).
+pub(crate) const HOST_TRANSITIONS: usize = 28;
+// The title's legacy `ResourceBarrier` calls (`crate::list` `barrier`).
+/// Calls and their barriers.
+pub(crate) const LEGACY_CALLS: usize = 29;
+pub(crate) const LEGACY_ENTRIES: usize = 30;
+/// The host `ResourceBarrier` calls they make (UAV, aliasing, the wait for
+/// buffers' shader writes) and their barriers.
+pub(crate) const LEGACY_HOST_CALLS: usize = 31;
+pub(crate) const LEGACY_HOST_ENTRIES: usize = 32;
+pub(crate) const COUNTERS: usize = 33;
+
+static TOTAL: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
+
+/// Events a thread counts before it adds its cells to [`TOTAL`].
+const FLUSH_EVERY: u32 = 64;
+
+struct Local {
+    counts: [Cell<u64>; COUNTERS],
+    events: Cell<u32>,
+}
+
+impl Local {
+    fn flush(&self) {
+        for (cell, total) in self.counts.iter().zip(&TOTAL) {
+            let n = cell.replace(0);
+            if n != 0 {
+                total.fetch_add(n, Relaxed);
+            }
+        }
+        self.events.set(0);
+    }
+}
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    static LOCAL: Local = const {
+        Local { counts: [const { Cell::new(0) }; COUNTERS], events: Cell::new(0) }
+    };
+}
+
+/// One event: each `(counter, n)` added.
+#[inline]
+pub(crate) fn add<const K: usize>(counts: [(usize, u64); K]) {
+    let _ = LOCAL.try_with(|local| {
+        for (c, n) in counts {
+            let cell = &local.counts[c];
+            cell.set(cell.get().wrapping_add(n));
+        }
+        let events = local.events.get() + 1;
+        if events >= FLUSH_EVERY {
+            local.flush();
+        } else {
+            local.events.set(events);
+        }
+    });
+}
+
+/// SyncBefore and SyncAfter: whether each has ALL.
+#[inline]
+pub(crate) fn drains(sync: [u32; 2]) -> [bool; 2] {
+    sync.map(|s| s & super::SYNC_ALL != 0)
+}
+
+/// A host `Barrier` call of `globals`, `textures` and `buffers` (their
+/// syncs) in `groups` groups of each kind.
+#[inline]
+pub(crate) fn host_call(
+    groups: [u64; 3],
+    globals: impl Iterator<Item = ([u32; 2], bool)>,
+    textures: impl Iterator<Item = [u32; 2]>,
+    buffers: impl Iterator<Item = [u32; 2]>,
+) {
+    let mut entries = [0u64; 3];
+    let [mut either, mut before, mut after, mut full] = [0u64; 4];
+    let mut tally = |sync: [u32; 2]| {
+        let [b, a] = drains(sync);
+        either += u64::from(b || a);
+        before += u64::from(b);
+        after += u64::from(a);
+    };
+    for (sync, is_full) in globals {
+        entries[0] += 1;
+        full += u64::from(is_full);
+        tally(sync);
+    }
+    for sync in textures {
+        entries[1] += 1;
+        tally(sync);
+    }
+    for sync in buffers {
+        entries[2] += 1;
+        tally(sync);
+    }
+    add([
+        (CALLS, 1),
+        (DRAIN_CALLS, u64::from(either != 0)),
+        (GROUPS_GLOBAL, groups[0]),
+        (GROUPS_TEXTURE, groups[1]),
+        (GROUPS_BUFFER, groups[2]),
+        (GLOBALS, entries[0]),
+        (TEXTURES, entries[1]),
+        (BUFFERS, entries[2]),
+        (ALL_EITHER, either),
+        (ALL_BEFORE, before),
+        (ALL_AFTER, after),
+        (FULL_GLOBALS, full),
+    ]);
+}
+
+/// The `barriers:` line of `counts` over `secs` seconds and `frames`
+/// frames: everything per frame.
+pub(crate) fn text(counts: &[u64; COUNTERS], secs: f64, frames: f64) -> String {
+    let f = |i: usize| if frames > 0.0 { counts[i] as f64 / frames } else { 0.0 };
+    let sum = |is: &[usize]| is.iter().map(|&i| f(i)).sum::<f64>();
+    format!(
+        "barriers: secs={secs:.1} frames={frames:.0} per frame: host Barrier calls={:.1} drain_calls={:.1} \
+         groups={:.1} (global={:.1} texture={:.1} buffer={:.1}) entries={:.1} (global={:.1} texture={:.1} buffer={:.1}) \
+         all_drains={:.1} (before={:.1} after={:.1} full_globals={:.1}) | title Barrier calls={:.1} groups={:.1} \
+         (buffer={:.1} texture={:.1} other={:.1}) entries={:.1} (buffer={:.1} texture={:.1}) asked_all={:.1} \
+         passed_global={:.1} passed_texture={:.1} dropped={:.1} no_host_texture={:.1} | from pipeline_syncs={:.1} \
+         legacy_transitions={:.1} host_waits={:.1} host_transitions={:.1} widened_refused={:.1} widened_indirect={:.1} \
+         | legacy ResourceBarrier calls={:.1} entries={:.1} host_calls={:.1} host_entries={:.1}",
+        f(CALLS),
+        f(DRAIN_CALLS),
+        sum(&[GROUPS_GLOBAL, GROUPS_TEXTURE, GROUPS_BUFFER]),
+        f(GROUPS_GLOBAL),
+        f(GROUPS_TEXTURE),
+        f(GROUPS_BUFFER),
+        sum(&[GLOBALS, TEXTURES, BUFFERS]),
+        f(GLOBALS),
+        f(TEXTURES),
+        f(BUFFERS),
+        f(ALL_EITHER),
+        f(ALL_BEFORE),
+        f(ALL_AFTER),
+        f(FULL_GLOBALS),
+        f(TITLE_CALLS),
+        sum(&[TITLE_GROUPS_BUFFER, TITLE_GROUPS_TEXTURE, TITLE_GROUPS_OTHER]),
+        f(TITLE_GROUPS_BUFFER),
+        f(TITLE_GROUPS_TEXTURE),
+        f(TITLE_GROUPS_OTHER),
+        sum(&[TITLE_BUFFERS, TITLE_TEXTURES]),
+        f(TITLE_BUFFERS),
+        f(TITLE_TEXTURES),
+        f(TITLE_ASKED_ALL),
+        f(TITLE_PASSED_GLOBALS),
+        f(TITLE_PASSED_TEXTURES),
+        f(TITLE_DROPPED),
+        f(TITLE_NO_HOST),
+        f(SYNCS),
+        f(LEGACY_TRANSITIONS),
+        f(HOST_WAITS),
+        f(HOST_TRANSITIONS),
+        f(WIDENED_REFUSED),
+        f(WIDENED_INDIRECT),
+        f(LEGACY_CALLS),
+        f(LEGACY_ENTRIES),
+        f(LEGACY_HOST_CALLS),
+        f(LEGACY_HOST_ENTRIES),
+    )
+}
+
+/// Called by the frame meter each second with that second's `frames`: the
+/// `barriers:` info line ([`text`]) once in about ten seconds, of the counts
+/// since the line before. The first call starts the count.
+pub(crate) fn line(frames: f64) {
+    static SINCE: std::sync::Mutex<Option<(std::time::Instant, f64)>> = std::sync::Mutex::new(None);
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some((then, counted)) = *since else {
+        *since = Some((now, 0.0));
+        TOTAL.iter().for_each(|c| c.store(0, Relaxed));
+        return;
+    };
+    let counted = counted + frames;
+    let secs = now.duration_since(then).as_secs_f64();
+    if secs < 9.5 {
+        *since = Some((then, counted));
+        return;
+    }
+    *since = Some((now, 0.0));
+    drop(since);
+    let counts: [u64; COUNTERS] = std::array::from_fn(|i| TOTAL[i].swap(0, Relaxed));
+    tracing::info!("{}", text(&counts, secs, counted));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_line_says_each_count_per_frame() {
+        let mut counts = [0u64; COUNTERS];
+        for (i, n) in counts.iter_mut().enumerate() {
+            *n = (i as u64 + 1) * 10;
+        }
+        let line = text(&counts, 10.04, 10.0);
+        assert_eq!(
+            line,
+            "barriers: secs=10.0 frames=10 per frame: host Barrier calls=1.0 drain_calls=2.0 \
+             groups=12.0 (global=3.0 texture=4.0 buffer=5.0) entries=21.0 (global=6.0 texture=7.0 buffer=8.0) \
+             all_drains=9.0 (before=10.0 after=11.0 full_globals=12.0) | title Barrier calls=13.0 groups=45.0 \
+             (buffer=14.0 texture=15.0 other=16.0) entries=35.0 (buffer=17.0 texture=18.0) asked_all=19.0 \
+             passed_global=20.0 passed_texture=21.0 dropped=22.0 no_host_texture=23.0 | from pipeline_syncs=26.0 \
+             legacy_transitions=27.0 host_waits=28.0 host_transitions=29.0 widened_refused=25.0 widened_indirect=24.0 \
+             | legacy ResourceBarrier calls=30.0 entries=31.0 host_calls=32.0 host_entries=33.0"
+        );
+    }
+
+    #[test]
+    fn no_frames_says_zero() {
+        let line = text(&[7; COUNTERS], 9.6, 0.0);
+        assert!(line.starts_with("barriers: secs=9.6 frames=0 per frame: host Barrier calls=0.0 "), "{line}");
+    }
+
+    #[test]
+    fn a_call_counts_its_groups_entries_and_drains() {
+        use super::super::SYNC_ALL;
+        const SHADE: u32 = 0x1000;
+        LOCAL.with(Local::flush);
+        let before: [u64; COUNTERS] = std::array::from_fn(|i| TOTAL[i].load(Relaxed));
+        host_call(
+            [1, 1, 0],
+            [([SYNC_ALL, SYNC_ALL], true), ([SHADE, SHADE], false)].into_iter(),
+            [[SHADE, SYNC_ALL]].into_iter(),
+            std::iter::empty(),
+        );
+        LOCAL.with(Local::flush);
+        let d = |i: usize| TOTAL[i].load(Relaxed) - before[i];
+        // Other tests may count in parallel only through their own threads'
+        // cells, flushed after 64 events; this thread's are exact here.
+        assert!(d(CALLS) >= 1 && d(GLOBALS) >= 2 && d(TEXTURES) >= 1);
+        assert!(d(ALL_EITHER) >= 2 && d(ALL_BEFORE) >= 1 && d(ALL_AFTER) >= 2 && d(FULL_GLOBALS) >= 1);
+    }
+}

@@ -91,6 +91,8 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+pub(crate) mod totals;
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -534,6 +536,7 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     if barriers.is_empty() {
         return;
     }
+    totals::add([(totals::HOST_TRANSITIONS, barriers.len() as u64)]);
     match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => {
             // Helper lists have no HostList or saved title batch.
@@ -764,6 +767,12 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
+    /// What the call held, for [`totals`]: groups of buffer barriers, of
+    /// texture barriers and the rest (each made [`FULL`]); buffer and
+    /// texture entries; entries with ALL in SyncBefore or SyncAfter.
+    seen_groups: [u32; 3],
+    seen_entries: [u32; 2],
+    asked_all: u32,
     /// Diagnostics: resource and index in `textures` for whole-texture
     /// barriers, in recording order, and resources named by a range.
     #[cfg(feature = "diagnostics")]
@@ -791,6 +800,9 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.twins.clear();
     read.twin_waits.clear();
     read.refused = 0;
+    read.seen_groups = [0; 3];
+    read.seen_entries = [0; 2];
+    read.asked_all = 0;
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -800,6 +812,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     if groups.is_null() || count > MOST_GROUPS {
         #[cfg(feature = "diagnostics")]
         stats::add(stats::UNKNOWN_GROUPS, 1);
+        read.seen_groups[2] += 1;
         read.keep(FULL);
     } else {
         // SAFETY: the title passes `count` groups.
@@ -808,6 +821,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
                 #[cfg(feature = "diagnostics")]
                 stats::add(stats::UNKNOWN_GROUPS, 1);
+                read.seen_groups[2] += 1;
                 read.keep(FULL);
                 continue;
             }
@@ -819,7 +833,10 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
+                    read.seen_groups[0] += 1;
+                    read.seen_entries[0] += group.count;
                     for r in records {
+                        read.asked_all += u32::from((r.sync[0] | r.sync[1]) & SYNC_ALL != 0);
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
                         read.entries.push((g, Some(r.resource)));
@@ -833,7 +850,10 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::TEXTURE_ENTRIES, u64::from(group.count));
+                    read.seen_groups[1] += 1;
+                    read.seen_entries[1] += group.count;
                     for r in records {
+                        read.asked_all += u32::from((r.sync[0] | r.sync[1]) & SYNC_ALL != 0);
                         #[cfg(feature = "diagnostics")]
                         read.entries.push((Global { sync: r.sync, access: r.access }, None));
                         read.texture(r);
@@ -842,6 +862,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                 _ => {
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::UNKNOWN_GROUPS, 1);
+                    read.seen_groups[2] += 1;
                     read.keep(FULL);
                 }
             }
@@ -1400,6 +1421,7 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
         crate::passes::by(stats::SITE_CLAMP_AFTER);
     }
     list.note_gpu_barrier_work();
+    totals::add([(totals::HOST_WAITS, 1)]);
     let barrier = Buffer {
         sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
         access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
@@ -1411,6 +1433,7 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
 }
 
 fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+    totals::host_call([0, 0, 1], std::iter::empty(), std::iter::empty(), barriers.iter().map(|b| b.sync));
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -1521,6 +1544,7 @@ pub(crate) fn card_copy_before(
         dst_was_readable,
     );
     if count > 0 {
+        totals::add([(totals::HOST_WAITS, count as u64)]);
         record_buffers(list, &barriers[..count]);
     }
 }
@@ -1538,6 +1562,7 @@ pub(crate) fn card_copy_after(
         src.map(Interface::as_raw),
         dst.as_raw(),
     );
+    totals::add([(totals::HOST_WAITS, count as u64)]);
     record_buffers(list, &barriers[..count]);
 }
 
@@ -1582,6 +1607,7 @@ pub(crate) fn wait_for_copy(list: &HostList, phase: Wait, src: &ID3D12Resource, 
         }
         list.note_gpu_barrier_work();
         list.bump_indirect_epoch();
+        totals::add([(totals::HOST_WAITS, count as u64)]);
         record_buffers(list, &barriers[..count]);
     } else {
         wait(list, phase);
@@ -1608,6 +1634,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.bump_indirect_epoch();
     let global = wait.global();
     let global = if list.compute { sanitize_compute_global(&global) } else { global };
+    totals::add([(totals::HOST_WAITS, 1)]);
     record(&list.list7, &[global], &[]);
 }
 
@@ -1801,6 +1828,12 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         };
         count += 1;
     }
+    totals::host_call(
+        [u64::from(!globals.is_empty()), u64::from(!textures.is_empty()), 0],
+        globals.iter().map(|g| (g.sync, *g == FULL)),
+        textures.iter().map(|t| t.sync),
+        std::iter::empty(),
+    );
     // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
     // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
     // call, and the textures they borrow are held by the caller.
@@ -1938,12 +1971,40 @@ pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    groups_on(list, count, groups, true)
+}
+
+/// [`title_groups`], of a call of the title's (`title_call`, counted as
+/// one in [`totals`]) or of a legacy transition ([`title_transition`]).
+fn groups_on(list: &HostList, count: u32, groups: *const u8, title_call: bool) -> bool {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
         read.prepare_for_list(list.compute);
+        if title_call {
+            totals::add([
+                (totals::TITLE_CALLS, 1),
+                (totals::TITLE_GROUPS_BUFFER, u64::from(read.seen_groups[0])),
+                (totals::TITLE_GROUPS_TEXTURE, u64::from(read.seen_groups[1])),
+                (totals::TITLE_GROUPS_OTHER, u64::from(read.seen_groups[2])),
+                (totals::TITLE_BUFFERS, u64::from(read.seen_entries[0])),
+                (totals::TITLE_TEXTURES, u64::from(read.seen_entries[1])),
+                (totals::TITLE_ASKED_ALL, u64::from(read.asked_all)),
+                (totals::TITLE_PASSED_GLOBALS, read.kept.len() as u64),
+                (totals::TITLE_PASSED_TEXTURES, read.textures.len() as u64),
+                (totals::TITLE_DROPPED, u64::from(read.dropped[0] + read.dropped[1])),
+                (totals::TITLE_NO_HOST, u64::from(read.refused)),
+                (totals::WIDENED_INDIRECT, u64::from(read.widened)),
+                (totals::WIDENED_REFUSED, u64::from(read.any_access)),
+            ]);
+        } else {
+            totals::add([
+                (totals::WIDENED_INDIRECT, u64::from(read.widened)),
+                (totals::WIDENED_REFUSED, u64::from(read.any_access)),
+            ]);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -2035,7 +2096,8 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
         _pad: 0,
     };
     let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    totals::add([(totals::LEGACY_TRANSITIONS, 1)]);
+    groups_on(list, 1, std::ptr::from_ref(&group).cast(), false);
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -2043,6 +2105,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    totals::add([(totals::SYNCS, 1)]);
     list.note_barriers(&[FULL], &[]);
     list.bump_indirect_epoch();
     if coalesce_list_barriers() {
