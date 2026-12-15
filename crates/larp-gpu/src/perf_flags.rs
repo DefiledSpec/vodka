@@ -75,11 +75,52 @@ pub(crate) fn upload_heap_retain() -> bool {
 /// keeps them out of the pipeline warm manifest's identity
 /// (`crate::pipeline::manifest`): none changes a pipeline.
 #[cfg(test)]
-pub(crate) const VODKA_SWITCHES: &[&str] = &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE];
+pub(crate) const VODKA_SWITCHES: &[&str] = &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW];
 
 const PARK_CLOSE: &str = "VODKA_PARK_CLOSE";
 const FOLD_BARRIERS: &str = "VODKA_FOLD_BARRIERS";
 const COPY_GATE: &str = "VODKA_COPY_GATE";
+const FILL_NOW: &str = "VODKA_FILL_NOW";
+
+/// [`fill_now`] kinds, a bit each.
+pub(crate) const FILL_NOW_TABLE: u8 = 1;
+pub(crate) const FILL_NOW_ROOT: u8 = 2;
+pub(crate) const FILL_NOW_UPLOAD: u8 = 4;
+pub(crate) const FILL_NOW_FOOTPRINT: u8 = 8;
+
+/// `VODKA_FILL_NOW`, a test of flicker: the kinds of fill of the list's
+/// upload memory from title memory (`HostList::defer_fill`) made when they
+/// are recorded instead of when the list is submitted, as `crate::hairtables`
+/// does for the hair colour tables (the title can hold the next frame's
+/// bytes there by the submission). A comma list of `table`, `root`, `upload`,
+/// `footprint`, or `all`; unset or anything else: none (as before).
+#[inline]
+pub(crate) fn fill_now() -> u8 {
+    static KINDS: OnceLock<u8> = OnceLock::new();
+    *KINDS.get_or_init(|| {
+        let value = std::env::var(FILL_NOW).ok();
+        let kinds = fill_now_kinds(value.as_deref());
+        if value.is_some() {
+            tracing::info!(kinds, value = value.as_deref().unwrap_or(""), "perf: fills read when recorded ({FILL_NOW})");
+        }
+        kinds
+    })
+}
+
+fn fill_now_kinds(value: Option<&str>) -> u8 {
+    value.map_or(0, |v| {
+        v.split(',')
+            .map(|k| match k.trim().to_ascii_lowercase().as_str() {
+                "table" => FILL_NOW_TABLE,
+                "root" => FILL_NOW_ROOT,
+                "upload" => FILL_NOW_UPLOAD,
+                "footprint" => FILL_NOW_FOOTPRINT,
+                "all" => FILL_NOW_TABLE | FILL_NOW_ROOT | FILL_NOW_UPLOAD | FILL_NOW_FOOTPRINT,
+                _ => 0,
+            })
+            .fold(0, |a, b| a | b)
+    })
+}
 
 /// A title list's native `Close` parked for the submitter, which may append
 /// the submission's maintenance to it (`HostList::close_title`,
@@ -132,6 +173,18 @@ mod tests {
         for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
             assert!(!flag_on(Some(OsStr::new(v))), "{v:?} should turn the flag off");
         }
+    }
+
+    #[test]
+    fn fill_now_kinds_parse_a_comma_list() {
+        use super::*;
+        assert_eq!(fill_now_kinds(None), 0);
+        assert_eq!(fill_now_kinds(Some("")), 0);
+        assert_eq!(fill_now_kinds(Some("0")), 0);
+        assert_eq!(fill_now_kinds(Some("footprint")), FILL_NOW_FOOTPRINT);
+        assert_eq!(fill_now_kinds(Some(" Table , root")), FILL_NOW_TABLE | FILL_NOW_ROOT);
+        assert_eq!(fill_now_kinds(Some("all")), 15);
+        assert_eq!(fill_now_kinds(Some("upload,bogus")), FILL_NOW_UPLOAD);
     }
 
     #[test]

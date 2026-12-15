@@ -13644,6 +13644,20 @@ impl HostList {
     /// constant view whose source is in the transient pool:
     /// `crate::fillclose`.)
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
+        // `VODKA_FILL_NOW` (a flicker test, off by default): this kind is
+        // read now, as the hair tables' copies are ([`fill_at_recording`]
+        // takes the piece's system copy itself).
+        let now = match from {
+            StepFrom::FillTable => crate::perf_flags::FILL_NOW_TABLE,
+            StepFrom::FillRoot => crate::perf_flags::FILL_NOW_ROOT,
+            StepFrom::FillUpload => crate::perf_flags::FILL_NOW_UPLOAD,
+            StepFrom::FillFootprint => crate::perf_flags::FILL_NOW_FOOTPRINT,
+            StepFrom::CopyRegion | StepFrom::CopyResource => 0,
+        };
+        if crate::perf_flags::fill_now() & now != 0 {
+            fill_at_recording(dst, src, len);
+            return;
+        }
         // A piece's address is not memory: its system copy is read
         // (`crate::pieces`).
         let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
