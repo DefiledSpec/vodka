@@ -690,7 +690,10 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
     };
     let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
     // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
-    unsafe { SetThreadPriority(target, level) != 0 }
+    let ok = unsafe { SetThreadPriority(target, level) != 0 };
+    // A priority kept by `crate::threadprio` is asked again.
+    crate::threadprio::changed();
+    ok
 }
 
 #[cfg(not(windows))]

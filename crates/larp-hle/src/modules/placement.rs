@@ -716,17 +716,16 @@ pub fn recording_priority_enabled() -> bool {
 
 /// Preserve the title's priority cap and any priority change during a phase.
 /// In particular, a serial phase can run on a thread with other duties.
+/// The priority is read and set through `larp_gpu::threadprio`, which asks
+/// the system only where it may have changed since (`VODKA_PRIORITY_CACHE`).
 pub fn with_recording_priority<T>(record: impl FnOnce() -> T) -> T {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
     if !recording_priority_enabled() {
         return record();
     }
-    // SAFETY: the pseudo-handle is used synchronously on the calling thread.
-    let thread = unsafe { GetCurrentThread() };
     record_at_priority(
         title_priority_max(),
-        || unsafe { GetThreadPriority(thread) },
-        |priority| unsafe { SetThreadPriority(thread, priority) != 0 },
+        larp_gpu::threadprio::current,
+        larp_gpu::threadprio::set,
         record,
     )
 }
@@ -773,7 +772,10 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             _ => priority,
         }
     };
-    host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped)
+    let ok = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped);
+    // Any thread's, this one's included: a priority kept is asked again.
+    larp_gpu::threadprio::changed();
+    ok
 }
 
 /// Keeps Windows wake boosts active when the title tries to disable them.
