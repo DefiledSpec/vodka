@@ -2712,7 +2712,8 @@ impl Bits {
     }
 }
 
-/// Single dynamic slots a list takes at a time (`State::single`).
+/// Single dynamic slots a list takes at a time (`State::single`), unless
+/// `VODKA_SINGLES_AT_ONCE` asks another (`crate::perf_flags::singles_at_once`).
 const SINGLES_AT_ONCE: u32 = 16;
 
 /// The most entries a table's list has: a selected entry past it (an index
@@ -10336,7 +10337,7 @@ impl State {
         if let Some(index) = self.bundle_slots.run(heap_key, 1) {
             return Some(index);
         }
-        let (first, n) = host.dynamic_batch(1, SINGLES_AT_ONCE)?;
+        let (first, n) = host.dynamic_batch(1, crate::perf_flags::singles_at_once(SINGLES_AT_ONCE))?;
         self.dynamic.push((heap_key, first, n));
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));

@@ -75,12 +75,42 @@ pub(crate) fn upload_heap_retain() -> bool {
 /// keeps them out of the pipeline warm manifest's identity
 /// (`crate::pipeline::manifest`): none changes a pipeline.
 #[cfg(test)]
-pub(crate) const VODKA_SWITCHES: &[&str] = &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW];
+pub(crate) const VODKA_SWITCHES: &[&str] = &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW, SINGLES_AT_ONCE];
 
 const PARK_CLOSE: &str = "VODKA_PARK_CLOSE";
 const FOLD_BARRIERS: &str = "VODKA_FOLD_BARRIERS";
 const COPY_GATE: &str = "VODKA_COPY_GATE";
 const FILL_NOW: &str = "VODKA_FILL_NOW";
+const SINGLES_AT_ONCE: &str = "VODKA_SINGLES_AT_ONCE";
+
+/// The most `VODKA_SINGLES_AT_ONCE` takes: a list holds what it took until
+/// its submission has run, the rest of a run unused.
+const SINGLES_AT_ONCE_MOST: u32 = 256;
+
+/// `VODKA_SINGLES_AT_ONCE=<n>`: the single dynamic view slots a list takes
+/// from its heap at a time (`crate::draw::State::single`, one take of the
+/// heap's lock each), `1..=256`; unset or anything else: `default`. The
+/// heap still takes fewer when its free slots run low
+/// (`crate::descriptor::host::HostHeap::dynamic_batch`). Read once.
+#[inline]
+pub(crate) fn singles_at_once(default: u32) -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        let value = std::env::var(SINGLES_AT_ONCE).ok();
+        let n = singles_at_once_of(value.as_deref(), default);
+        if value.is_some() {
+            tracing::info!(n, value = value.as_deref().unwrap_or(""), "perf: single view slots a list takes at a time ({SINGLES_AT_ONCE})");
+        }
+        n
+    })
+}
+
+fn singles_at_once_of(value: Option<&str>, default: u32) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|n| (1..=SINGLES_AT_ONCE_MOST).contains(n))
+        .unwrap_or(default)
+}
 
 /// [`fill_now`] kinds, a bit each.
 pub(crate) const FILL_NOW_TABLE: u8 = 1;
@@ -185,6 +215,22 @@ mod tests {
         assert_eq!(fill_now_kinds(Some(" Table , root")), FILL_NOW_TABLE | FILL_NOW_ROOT);
         assert_eq!(fill_now_kinds(Some("all")), 15);
         assert_eq!(fill_now_kinds(Some("upload,bogus")), FILL_NOW_UPLOAD);
+    }
+
+    #[test]
+    fn singles_at_once_takes_a_count_in_range_else_the_default() {
+        use super::singles_at_once_of as of;
+        assert_eq!(of(None, 16), 16);
+        assert_eq!(of(Some(""), 16), 16);
+        assert_eq!(of(Some("64"), 16), 64);
+        assert_eq!(of(Some(" 32
+"), 16), 32);
+        assert_eq!(of(Some("1"), 16), 1);
+        assert_eq!(of(Some("256"), 16), 256);
+        assert_eq!(of(Some("0"), 16), 16);
+        assert_eq!(of(Some("257"), 16), 16);
+        assert_eq!(of(Some("-4"), 16), 16);
+        assert_eq!(of(Some("lots"), 16), 16);
     }
 
     #[test]
