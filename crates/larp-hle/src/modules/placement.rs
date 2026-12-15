@@ -773,8 +773,9 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         }
     };
     let ok = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped);
-    // Any thread's, this one's included: a priority kept is asked again.
-    larp_gpu::threadprio::changed();
+    // That thread's (this one's by the pseudo-handle) priority kept is asked
+    // again.
+    larp_gpu::threadprio::changed_on(thread as usize);
     ok
 }
 
