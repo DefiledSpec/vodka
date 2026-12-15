@@ -1312,9 +1312,10 @@ struct MemoryBasicInformation {
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    #[cfg(test)]
     fn GetCurrentThread() -> isize;
+    #[cfg(test)]
     fn GetThreadPriority(thread: isize) -> i32;
-    fn SetThreadPriority(thread: isize, priority: i32) -> i32;
     fn VirtualQuery(
         address: *const core::ffi::c_void,
         buffer: *mut MemoryBasicInformation,
@@ -3607,12 +3608,10 @@ fn boost_from(old: i32, target: i32) -> Option<i32> {
 #[inline]
 fn boost_current_thread_priority() -> Option<i32> {
     #[cfg(windows)]
-    // SAFETY: Win32 pseudo-handle for the calling thread.
-    unsafe {
+    {
         let target = boost_priority()?;
-        let h = GetCurrentThread();
-        let old = boost_from(GetThreadPriority(h), target)?;
-        if SetThreadPriority(h, target) != 0 {
+        let old = boost_from(larp_gpu::threadprio::current(), target)?;
+        if larp_gpu::threadprio::set(target) {
             Some(old)
         } else {
             static FAILED: AtomicBool = AtomicBool::new(false);
@@ -3635,9 +3634,7 @@ fn boost_current_thread_priority() -> Option<i32> {
 fn restore_current_thread_priority(old: Option<i32>) {
     #[cfg(windows)]
     if let Some(old) = old {
-        // SAFETY: Win32 pseudo-handle for the calling thread.
-        let ok = unsafe { SetThreadPriority(GetCurrentThread(), old) } != 0;
-        if !ok {
+        if !larp_gpu::threadprio::set(old) {
             static FAILED: AtomicBool = AtomicBool::new(false);
             if !FAILED.swap(true, Ordering::Relaxed) {
                 tracing::warn!(

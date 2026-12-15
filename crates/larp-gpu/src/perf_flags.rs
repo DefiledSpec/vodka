@@ -75,12 +75,15 @@ pub(crate) fn upload_heap_retain() -> bool {
 /// keeps them out of the pipeline warm manifest's identity
 /// (`crate::pipeline::manifest`): none changes a pipeline.
 #[cfg(test)]
-pub(crate) const VODKA_SWITCHES: &[&str] = &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW];
+pub(crate) const VODKA_SWITCHES: &[&str] = &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW, PRIORITY_CACHE];
 
 const PARK_CLOSE: &str = "VODKA_PARK_CLOSE";
 const FOLD_BARRIERS: &str = "VODKA_FOLD_BARRIERS";
 const COPY_GATE: &str = "VODKA_COPY_GATE";
 const FILL_NOW: &str = "VODKA_FILL_NOW";
+/// `crate::threadprio`: a thread's priority kept between the render
+/// phases' priority wrappers (default on; `0`/`off` asks the system each time).
+pub(crate) const PRIORITY_CACHE: &str = "VODKA_PRIORITY_CACHE";
 
 /// [`fill_now`] kinds, a bit each.
 pub(crate) const FILL_NOW_TABLE: u8 = 1;
