@@ -81,6 +81,15 @@ pub fn toggle() {
     }
 }
 
+/// The executable's build ID, shown as the panel's second row so a
+/// screenshot says which build it came from.
+static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Sets the build ID the panel shows (the first call wins).
+pub fn set_build(id: &str) {
+    let _ = BUILD.set(id.to_owned());
+}
+
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
@@ -746,6 +755,13 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            if let Some(build) = super::BUILD.get() {
+                let text: String = format!("build {build}").chars().take(COLUMNS as usize).collect();
+                rows.push(Row {
+                    band: Band::Plain,
+                    spans: vec![span(0, text, Tone::Dim)],
+                });
+            }
             if let Some([rw, rh, ow, oh]) = crate::dlss::dispatch_sizes() {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
