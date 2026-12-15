@@ -5469,7 +5469,7 @@ impl State {
                 crate::bvh::walker_bound(&stage.shader.hash);
             }
             if stage.walks_listed {
-                crate::rt::walks_bound(&stage.shader.hash);
+                crate::rt::walks_bound(&stage.shader.hash, &stage.told);
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
             // dropped before the host side is ready.
@@ -5479,7 +5479,7 @@ impl State {
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: the dispatch is dropped
             // (`LARP_DROP_UNBUILT_RT=0` runs it).
-            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash, &stage.told) {
                 return false;
             }
             STORES.set(t.stores);

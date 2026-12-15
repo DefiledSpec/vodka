@@ -3161,15 +3161,43 @@ pub(crate) fn counters() -> Option<u64> {
     made().map(|r| r.counts_gpu)
 }
 
+/// What a host pipeline stage's binds tell [`walks_bound`] and [`walks_unbuilt`] of its
+/// program, found once with the stage (`crate::pipeline::host::Stage::told`): its place in
+/// the site table ([`count`] parses the hash and scans the table at each call), and whether
+/// the stage's program was said already (its hash is in the function's `SAID` for good, so a
+/// later call would say nothing, and need not take the lock to find so).
+#[derive(Debug, Default)]
+pub(crate) struct Told {
+    program: Option<usize>,
+    walks_said: std::sync::atomic::AtomicBool,
+    unbuilt_said: std::sync::atomic::AtomicBool,
+}
+
+impl Told {
+    pub(crate) fn of(hash: &str) -> Self {
+        Self {
+            program: u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program),
+            ..Self::default()
+        }
+    }
+}
+
 /// A listed program bound with its walks (its translation without queries).
-pub(crate) fn walks_bound(hash: &str) {
-    count(hash, P_WALKS_BOUND);
+pub(crate) fn walks_bound(hash: &str, told: &Told) {
+    // (As `count(hash, P_WALKS_BOUND)`: a program outside the table counts nothing for it.)
+    if let Some(k) = told.program {
+        P[k][P_WALKS_BOUND].fetch_add(1, Ordering::Relaxed);
+    }
+    if told.walks_said.load(Ordering::Relaxed) {
+        return;
+    }
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
         said.push(hash.to_owned());
         tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
     }
+    told.walks_said.store(true, Ordering::Relaxed);
 }
 
 /// A program that reads title memory by address and traces no host structure is bound for a
@@ -3184,10 +3212,14 @@ pub(crate) fn walks_bound(hash: &str) {
 /// device removed 0x887A0006 in 6d7fe7745ab9c6d8 (RaytraceVBuffer_..._WithFar) right after
 /// this program was said (2026-12-12). Its effect is lost either way: what it would have
 /// traced is not there.
-pub(crate) fn walks_unbuilt(hash: &str) -> bool {
+pub(crate) fn walks_unbuilt(hash: &str, told: &Told) -> bool {
     let run = !drop_unbuilt();
-    if !run {
+    // (`drop_unbuilt` is fixed for the run, so each call for this program takes the same
+    // branch, whose `SAID` holds its hash once the first call is done.)
+    if told.unbuilt_said.load(Ordering::Relaxed) {
+    } else if !run {
         dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
+        told.unbuilt_said.store(true, Ordering::Relaxed);
     } else {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -3198,6 +3230,7 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
                 "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
             );
         }
+        told.unbuilt_said.store(true, Ordering::Relaxed);
     }
     #[cfg(feature = "diagnostics")]
     {
