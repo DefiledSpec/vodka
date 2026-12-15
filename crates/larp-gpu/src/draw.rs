@@ -8989,7 +8989,13 @@ impl State {
             let check_constants = persistent && !table_plan.constant_reads.is_empty();
             #[cfg(not(feature = "diagnostics"))]
             let check_constants = false;
-            if let Some(built) = self.built_mut_opt(compute, at)
+            // The diagnostics' constant check below names the pipeline while
+            // `built` is borrowed.
+            #[cfg(feature = "diagnostics")]
+            let pipeline = self.pipeline;
+            // One lookup of the list for the whole fast path: the own-table
+            // cache is borrowed beside it ([`State::built_mut_opt_and_own_cache`]).
+            if let Some((built, own_table_cache)) = self.built_mut_opt_and_own_cache(compute, at)
                 && !check_constants
                 && built.made
                 && built.part == part
@@ -9012,57 +9018,53 @@ impl State {
                     && picks.is_empty()
                 {
                     let key = (built.chunk, built.offset, table_plan_ptr);
-                    self.own_table_cache.get(&key).copied()
+                    own_table_cache.get(&key).copied()
                 } else {
                     None
                 };
                 if !needs_own || cached_own.is_some() {
+                    if built.counts != now {
+                        if built.counts.buffers != now.buffers || built.counts.textures != now.textures {
+                            crate::tablefill::add(crate::tablefill::N::Emptied, 1);
+                        }
+                        if built.counts.objects != now.objects {
+                            crate::tablefill::add(crate::tablefill::N::Opened, 1);
+                        }
+                        built.counts = now;
+                    }
+                    crate::tablefill::add(crate::tablefill::N::Found, 1);
+                    if built.owed == 0 {
+                        built.found.clear();
+                        crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                    }
+                    if let Some((own_chunk, own_offset, own_len)) = cached_own {
+                        starts.push(Placed {
+                            slot,
+                            source: Source::Table(at),
+                            len: own_len,
+                            chunk: own_chunk,
+                            offset: own_offset,
+                        });
+                    } else {
+                        starts.push(Placed {
+                            slot,
+                            source: Source::Table(at),
+                            len: built.words.len(),
+                            chunk: built.chunk,
+                            offset: built.offset,
+                        });
+                    }
                     #[cfg(feature = "diagnostics")]
-                    let pipeline = self.pipeline;
-                    if let Some(built) = self.built_mut_opt(compute, at) {
-                        if built.counts != now {
-                            if built.counts.buffers != now.buffers || built.counts.textures != now.textures {
-                                crate::tablefill::add(crate::tablefill::N::Emptied, 1);
-                            }
-                            if built.counts.objects != now.objects {
-                                crate::tablefill::add(crate::tablefill::N::Opened, 1);
-                            }
-                            built.counts = now;
-                        }
-                        crate::tablefill::add(crate::tablefill::N::Found, 1);
-                        if built.owed == 0 {
-                            built.found.clear();
-                            crate::tablefill::add(crate::tablefill::N::Skipped, 1);
-                        }
-                        if let Some((own_chunk, own_offset, own_len)) = cached_own {
-                            starts.push(Placed {
-                                slot,
-                                source: Source::Table(at),
-                                len: own_len,
-                                chunk: own_chunk,
-                                offset: own_offset,
-                            });
-                        } else {
-                            starts.push(Placed {
-                                slot,
-                                source: Source::Table(at),
-                                len: built.words.len(),
-                                chunk: built.chunk,
-                                offset: built.offset,
-                            });
-                        }
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            let len = built.words.len();
-                            for &(dword, end, computed) in &table_plan.constant_reads {
-                                let k = (dword / 8) as usize;
-                                let word = if k < len { Some(built.words[k]) } else { None };
-                                if word.is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0)
-                                    && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
-                                {
-                                    let place = (std::ptr::from_ref(t) as usize, slot, dword);
-                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(pipeline, t));
-                                }
+                    {
+                        let len = built.words.len();
+                        for &(dword, end, computed) in &table_plan.constant_reads {
+                            let k = (dword / 8) as usize;
+                            let word = if k < len { Some(built.words[k]) } else { None };
+                            if word.is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0)
+                                && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
+                            {
+                                let place = (std::ptr::from_ref(t) as usize, slot, dword);
+                                crate::constcheck::read_past(place, address, size, end, computed, || program_of(pipeline, t));
                             }
                         }
                     }
@@ -9793,20 +9795,18 @@ impl State {
     }
 
     /// The list at `at`, if it already exists, borrowed mutably without
-    /// growing `persistent_fast` or allocating from `built_pool`.
+    /// growing `persistent_fast` or allocating from `built_pool`; with the
+    /// own-table cache borrowed beside it (the fields lie apart), so that the
+    /// standing-table fast path of a bind looks the list up once.
     #[inline]
-    fn built_mut_opt(&mut self, compute: bool, at: At) -> Option<&mut Built> {
-        match at {
-            At::Slot(slot) => self.table_slots[usize::from(compute)].get_mut(usize::from(slot)).map(|s| &mut *s.built),
-            At::Persistent(i) => {
-                let idx = i as usize;
-                if idx < PERSISTENT_FAST {
-                    self.persistent_fast.get_mut(idx).and_then(|s| s.as_deref_mut())
-                } else {
-                    self.persistent.get_mut(&i).map(|b| &mut **b)
-                }
-            }
-        }
+    #[allow(clippy::type_complexity)]
+    fn built_mut_opt_and_own_cache(
+        &mut self,
+        compute: bool,
+        at: At,
+    ) -> Option<(&mut Built, &crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>)> {
+        let cache = &self.own_table_cache;
+        built_in(&mut self.table_slots, &mut self.persistent_fast, &mut self.persistent, compute, at).map(|b| (b, cache))
     }
 
     /// The list at `at`, which [`State::built_mut`] has made.
@@ -11257,6 +11257,29 @@ fn walked(entry: u32, found: &Entry) -> u32 {
         | (found.own as u32) << OWN_SHIFT
         | if found.owed { OWED } else { 0 }
         | (found.lasts as u32) << LASTS_SHIFT
+}
+
+/// The list at `at` of `State`'s lists, if it already exists
+/// ([`State::built_mut_opt_and_own_cache`]).
+#[inline]
+fn built_in<'a>(
+    table_slots: &'a mut [Vec<SlotTable>; 2],
+    persistent_fast: &'a mut [Option<Box<Built>>],
+    persistent: &'a mut crate::host::FastMap<u32, Box<Built>>,
+    compute: bool,
+    at: At,
+) -> Option<&'a mut Built> {
+    match at {
+        At::Slot(slot) => table_slots[usize::from(compute)].get_mut(usize::from(slot)).map(|s| &mut *s.built),
+        At::Persistent(i) => {
+            let idx = i as usize;
+            if idx < PERSISTENT_FAST {
+                persistent_fast.get_mut(idx).and_then(|s| s.as_deref_mut())
+            } else {
+                persistent.get_mut(&i).map(|b| &mut **b)
+            }
+        }
+    }
 }
 
 impl Built {
