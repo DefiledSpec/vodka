@@ -176,6 +176,9 @@ fn release_refs(refs: Vec<usize>) {
     }
 }
 
+const RECENT_REFS_LEN: usize = 16;
+const RECENT_REFS_MASK: usize = RECENT_REFS_LEN - 1;
+
 /// What a title list keeps: the recording being written and its words not
 /// handed over yet.
 #[derive(Default)]
@@ -186,9 +189,9 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    /// Direct-mapped cache of recently retained COM pointers for this recording
+    /// (avoids redundant atomics across alternating PSO/signature/resource binds).
+    recent_refs: [usize; RECENT_REFS_LEN],
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -212,13 +215,14 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        let slot = ((addr >> 4) ^ (addr >> 9)) & RECENT_REFS_MASK;
+        if self.recent_refs[slot] == addr {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+        self.recent_refs[slot] = addr;
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -238,7 +242,7 @@ impl Front {
             }
         }
         self.words.clear();
-        self.last_ref = 0;
+        self.recent_refs = [0; RECENT_REFS_LEN];
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -356,6 +360,7 @@ impl Front {
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
+        self.recent_refs = [0; RECENT_REFS_LEN];
     }
 }
 
@@ -1321,9 +1326,11 @@ fn threads() -> usize {
     // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
     // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
     // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
-    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
-    // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    // alongside the Xbox title threads. Half logical cores (6 on 12T–16T, 8 on
+    // >16T) keeps both title and translator threads off each other's cores and
+    // reduces cross-CCX thrashing on dual-CCX 8C/16T Zen 2 CPUs.
+    let cap = if cpus <= 16 { 6 } else { 8 };
+    (cpus / 2).clamp(2, cap)
 }
 
 #[cfg(test)]
@@ -3554,6 +3561,69 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.get_mut().unwrap().leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn deferred_recording_deduplicates_alternating_com_refs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        #[repr(C)]
+        struct Dummy {
+            object: Object,
+            dropped: *const AtomicBool,
+        }
+        impl Drop for Dummy {
+            fn drop(&mut self) {
+                unsafe { (*self.dropped).store(true, Ordering::SeqCst) };
+            }
+        }
+        extern "system" fn dummy_release(this: This) -> u32 {
+            object::release_boxed::<Dummy>(this)
+        }
+        static DUMMY_TABLE: Table<8> = {
+            let mut f = object::missing_table::<{ object::PIPELINE }, 8>();
+            f[2] = dummy_release as *const ();
+            Table(f)
+        };
+
+        let dropped_a = AtomicBool::new(false);
+        let dropped_b = AtomicBool::new(false);
+        let dummy_a = Box::into_raw(Box::new(Dummy {
+            object: Object::new(&DUMMY_TABLE),
+            dropped: &dropped_a,
+        }))
+        .cast_const()
+        .cast::<Object>();
+        let dummy_b = Box::into_raw(Box::new(Dummy {
+            object: Object::new(&DUMMY_TABLE),
+            dropped: &dropped_b,
+        }))
+        .cast_const()
+        .cast::<Object>();
+        object::add_ref(dummy_a); // title's initial ref = 1
+        object::add_ref(dummy_b); // title's initial ref = 1
+
+        let mut list = closed_list();
+        let this: This = (&raw mut *list).cast_const().cast();
+
+        // Alternate binding A -> B -> A -> B and verify COM ref deduplication.
+        list.thin.begin(0, dummy_a);
+        super::set_pipeline(this, dummy_b);
+        super::set_pipeline(this, dummy_a);
+        super::set_pipeline(this, dummy_b);
+        super::set_pipeline(this, dummy_a);
+        super::set_pipeline(this, dummy_b);
+
+        assert_eq!(list.thin.refs.len(), 2, "alternating COM binds must be deduplicated");
+
+        // Simulate the title releasing its own references while the recording is live.
+        let _ = dummy_release(dummy_a);
+        let _ = dummy_release(dummy_b);
+        assert!(!dropped_a.load(Ordering::SeqCst), "recording must keep COM object A alive");
+        assert!(!dropped_b.load(Ordering::SeqCst), "recording must keep COM object B alive");
+
+        list.thin.leave();
+        assert!(dropped_a.load(Ordering::SeqCst), "pinned COM object A must be released when recording ends");
+        assert!(dropped_b.load(Ordering::SeqCst), "pinned COM object B must be released when recording ends");
     }
 
     #[test]
