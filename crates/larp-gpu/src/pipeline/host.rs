@@ -988,15 +988,17 @@ impl HostPipeline {
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
-        let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
+        // The quad stage fills an absent pixel slot, so the common
+        // compute and graphics paths both fit in two inline entries.
+        let stages: smallvec::SmallVec<[_; 2]> = if let Some(cs) = compute {
+            smallvec::smallvec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
         } else {
             let first = match (mesh, find("vertex")) {
                 (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
                 (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
-            let mut stages = vec![first];
+            let mut stages: smallvec::SmallVec<[_; 2]> = smallvec::smallvec![first];
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
@@ -1021,7 +1023,7 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad, fallback, lean)?;
         }
-        let mut dxils: Vec<Option<Arc<[u8]>>> =
+        let mut dxils: smallvec::SmallVec<[_; 2]> =
             stages.iter().map(|&(s, _, quad)| s.dxil_bytes_for(quad, fallback, lean)).collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
@@ -1095,7 +1097,7 @@ impl HostPipeline {
         let mut samplers = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
-        let mut bound = Vec::new();
+        let mut bound = Vec::with_capacity(stages.len());
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad, fallback, lean)?;
             let t = &translated.host;
