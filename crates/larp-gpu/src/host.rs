@@ -16021,6 +16021,7 @@ impl Meter {
             crate::submitahead::line(frames);
             crate::reflex::line();
             crate::draw::heap_pass_line();
+            crate::rt::build_line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
