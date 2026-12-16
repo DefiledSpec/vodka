@@ -137,7 +137,17 @@ const RUNS: usize = 10;
 const DRAINS: usize = 11;
 /// Runs begun more than [`LATE_US`] after enqueue.
 const LATE: usize = DRAINS + 8;
-const N: usize = LATE + 1;
+/// The title's presents, all of them ([`presented`]): the frames the line
+/// is per (the frame meter's count is of its last second only).
+const PRESENTS: usize = LATE + 1;
+/// `VODKA_PRESENT_AHEAD`: presents queued ([`push_present`]), those that
+/// waited for the present before them to have run and their microseconds,
+/// and the microseconds the queued presents ran on `larp-submit-ahead`.
+const AHEAD_PRESENTS: usize = PRESENTS + 1;
+const PRESENT_WAITS: usize = PRESENTS + 2;
+const PRESENT_WAIT_US: usize = PRESENTS + 3;
+const PRESENT_RUN_US: usize = PRESENTS + 4;
+const N: usize = PRESENTS + 5;
 
 /// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
 const LATE_US: u64 = 8_000;
@@ -160,11 +170,13 @@ fn started() -> bool {
     })
 }
 
-/// Enqueues `work` in FIFO order behind previously queued calls.
-fn push(work: Work) {
+/// Enqueues `work` in FIFO order behind previously queued calls: the
+/// count of calls pushed with it (it has run once [`Line::done`] reaches
+/// that), or 0 if it ran inline.
+fn push(work: Work) -> u64 {
     if !started() {
         run(work);
-        return;
+        return 0;
     }
     let mut line = lock();
     if line.queue.len() >= MOST_QUEUED {
@@ -177,10 +189,12 @@ fn push(work: Work) {
     }
     line.queue.push_back((work, Instant::now()));
     line.pushed += 1;
-    PUSHED.store(line.pushed, SeqCst);
+    let pushed = line.pushed;
+    PUSHED.store(pushed, SeqCst);
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
     drop(line);
     GIVEN.notify_one();
+    pushed
 }
 
 /// Enqueues a detached title submission (taken starting at `began`).
@@ -195,6 +209,55 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
 pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
     add(OTHER, 1);
     push(Work::Call(Box::new(call)));
+}
+
+/// A title present (either way it is made): counted for the line's frames.
+pub(crate) fn presented() {
+    if on() {
+        add(PRESENTS, 1);
+    }
+}
+
+/// Whether this is the `larp-submit-ahead` thread.
+pub(crate) fn on_worker() -> bool {
+    WORKER.get()
+}
+
+/// `VODKA_PRESENT_AHEAD`: the [`Line::pushed`] count of the last present
+/// queued (it has run once [`Line::done`] reaches it). Written under [`LINE`].
+static LAST_PRESENT: AtomicU64 = AtomicU64::new(0);
+
+/// `VODKA_PRESENT_AHEAD` (`crate::queue::present`): queues `present`, the
+/// host's part of a title present, behind every call queued so far, once
+/// the present queued before it (if any) has run, so that at most one is
+/// queued. With no worker thread (or on it) it runs here, behind
+/// everything queued, as a present did before.
+pub(crate) fn push_present(present: impl FnOnce() + Send + 'static) {
+    if !started() || WORKER.get() {
+        drain(Drain::Present);
+        present();
+        return;
+    }
+    {
+        let mut line = lock();
+        let target = LAST_PRESENT.load(SeqCst);
+        if line.done < target {
+            let began = Instant::now();
+            while line.done < target {
+                line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
+            }
+            add(PRESENT_WAITS, 1);
+            add(PRESENT_WAIT_US, began.elapsed().as_micros() as u64);
+        }
+    }
+    add(AHEAD_PRESENTS, 1);
+    let pushed = push(Work::Call(Box::new(move || {
+        let began = Instant::now();
+        present();
+        add(PRESENT_RUN_US, began.elapsed().as_micros() as u64);
+    })));
+    // Only the title's presenting thread queues presents, one at a time.
+    LAST_PRESENT.store(pushed, SeqCst);
 }
 
 /// Waits until every call enqueued before this point has run.
@@ -276,6 +339,9 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: [u64; N] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
+    // The counts are of the line's whole interval (about five seconds),
+    // `frames` of the meter's last second.
+    let frames = if s[PRESENTS] > 0 { s[PRESENTS] as f64 } else { frames };
     let per = |v: u64| v as f64 / frames;
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let runs = s[RUNS].max(1);
@@ -287,7 +353,7 @@ pub(crate) fn line(frames: f64) {
          and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
          at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
          {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
-         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting",
+         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting; presents queued          (VODKA_PRESENT_AHEAD) {:.2}, {:.3} ms waiting for the present before ({:.2}), {:.3} ms running them",
         per(s[CALLS]),
         per(s[LISTS]),
         per(s[OTHER]),
@@ -307,12 +373,16 @@ pub(crate) fn line(frames: f64) {
         s[DELAY_MOST_US] as f64 / 1e3,
         s[LATE],
         s[QUEUED_MOST],
+        per(s[AHEAD_PRESENTS]),
+        ms(s[PRESENT_WAIT_US]),
+        per(s[PRESENT_WAITS]),
+        ms(s[PRESENT_RUN_US]),
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{Drain, Work, opted_value, push, push_present, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -344,5 +414,37 @@ mod tests {
         }
         wait_all(Drain::Other);
         assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<_>>());
+    }
+
+    /// `VODKA_PRESENT_AHEAD`: a queued present runs in call order, and the
+    /// next present is queued only once the one before it has run.
+    #[test]
+    fn presents_run_in_order_one_queued_at_a_time() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let first_ran = Arc::new(AtomicBool::new(false));
+        let call = |seen: &Arc<Mutex<Vec<u32>>>, i: u32| {
+            let seen = Arc::clone(seen);
+            push(Work::Call(Box::new(move || seen.lock().unwrap().push(i))));
+        };
+        call(&seen, 0);
+        {
+            let (seen, first_ran) = (Arc::clone(&seen), Arc::clone(&first_ran));
+            push_present(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                seen.lock().unwrap().push(1);
+                first_ran.store(true, Ordering::SeqCst);
+            });
+        }
+        call(&seen, 2);
+        {
+            let seen = Arc::clone(&seen);
+            push_present(move || seen.lock().unwrap().push(3));
+        }
+        // The second present was queued only after the first had run.
+        assert!(first_ran.load(Ordering::SeqCst));
+        call(&seen, 4);
+        wait_all(Drain::Other);
+        assert_eq!(*seen.lock().unwrap(), vec![0, 1, 2, 3, 4]);
     }
 }

@@ -16661,7 +16661,18 @@ impl Host {
             let alive = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(p.hwnd)).as_bool() };
             if !alive {
                 let hwnd = p.hwnd;
-                finish_window_loss(presenter, &WINDOW_LOST, || window_gone(hwnd));
+                finish_window_loss(presenter, &WINDOW_LOST, || {
+                    if crate::submitahead::on_worker() {
+                        // `VODKA_PRESENT_AHEAD`: the title's ending may wait
+                        // for title threads that wait for this one.
+                        let hwnd = hwnd.0 as usize;
+                        let _ = std::thread::Builder::new()
+                            .name("larp-window-gone".into())
+                            .spawn(move || window_gone(HWND(hwnd as *mut std::ffi::c_void)));
+                    } else {
+                        window_gone(hwnd);
+                    }
+                });
                 return None;
             }
         }

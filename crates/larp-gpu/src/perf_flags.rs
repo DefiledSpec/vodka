@@ -97,6 +97,7 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     AHEAD_SPLIT,
     EARLY_PRELUDE,
     EARLY_MIPS,
+    PRESENT_AHEAD,
 ];
 
 const COPY_RUNS: &str = "VODKA_COPY_RUNS";
@@ -430,6 +431,29 @@ pub(crate) fn early_mips() -> bool {
     *ON.get_or_init(|| {
         let on = opt_in(std::env::var(EARLY_MIPS).ok().as_deref());
         tracing::info!(on, "perf: mip handles' copies sent before a submission's preparation ({EARLY_MIPS})");
+        on
+    })
+}
+
+const PRESENT_AHEAD: &str = "VODKA_PRESENT_AHEAD";
+
+/// `VODKA_PRESENT_AHEAD=1` (default off; needs `LARP_SUBMIT_AHEAD`): the
+/// title's present no longer waits for `larp-submit-ahead` to have run
+/// every submission queued before it. The host's part of the present (what
+/// the queues still hold run, the copy to the swap chain and its Present)
+/// is queued on `larp-submit-ahead` as one more call, in the title's call
+/// order, so the card gets the same lists in the same order; the title
+/// goes on with its next frame meanwhile. At most one present is queued:
+/// the next present waits for the one before it to have run. A present
+/// with frame generation, Frame Warp, frame captures, `VODKA_SERIAL_FRAMES`
+/// or `VODKA_PRESENT_GATE_WAIT` runs as before (`crate::queue::present`).
+/// Read once.
+#[inline]
+pub(crate) fn present_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(PRESENT_AHEAD).ok().as_deref());
+        tracing::info!(on, "perf: the title's present queued on larp-submit-ahead, not waited for ({PRESENT_AHEAD})");
         on
     })
 }

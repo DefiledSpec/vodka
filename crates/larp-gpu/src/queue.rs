@@ -1262,6 +1262,13 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    crate::submitahead::presented();
+    // `VODKA_PRESENT_AHEAD`: the host's part queued on `larp-submit-ahead`.
+    if present_ahead_now() {
+        present_ahead(planes, plane_parameters);
+        larp_tracy::frame_mark();
+        return S_OK;
+    }
     crate::submitahead::drain(crate::submitahead::Drain::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
@@ -1394,6 +1401,148 @@ extern "system" fn present(
     larp_tracy::frame_mark();
     S_OK
 }
+
+/// Whether this present is queued on `larp-submit-ahead`
+/// (`VODKA_PRESENT_AHEAD`, [`present_ahead`]): only with presents sent
+/// ahead, and not with what needs the present made where the title is or
+/// waited for (frame generation, Frame Warp, frame captures, the flicker
+/// tests' `VODKA_SERIAL_FRAMES` and `VODKA_PRESENT_GATE_WAIT`), which take
+/// the path before.
+fn present_ahead_now() -> bool {
+    static FRAMES_LISTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::present_ahead()
+        && crate::submitahead::on()
+        && crate::host::late()
+        && crate::perf_flags::serial_frames() < crate::perf_flags::SERIAL_PRESENT
+        && crate::perf_flags::present_gate_wait().is_none()
+        && crate::capture::folder().is_none()
+        && !*FRAMES_LISTED.get_or_init(|| std::env::var_os("LARP_CAPTURE_FRAMES").is_some_and(|v| !v.is_empty()))
+        && !crate::xefg::on()
+        && !crate::dlssfg::dlss_wanted()
+        && !crate::framewarp::active()
+}
+
+/// What a present queued ahead shows: the picture and the planes laid over
+/// it. Its textures are the layer's own (`Arc`s), kept by the present.
+struct Shown {
+    texture: crate::resource::Made,
+    over: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    #[cfg(feature = "diagnostics")]
+    resource: usize,
+}
+
+// SAFETY: the host textures are D3D12 resources and layer state behind
+// locks, used from any thread (the detached lists of `crate::submitahead`
+// carry them to `larp-submit-ahead` the same way).
+unsafe impl Send for Shown {}
+
+/// `VODKA_PRESENT_AHEAD`: [`present`] without the wait for
+/// `larp-submit-ahead` to have run every call queued before it. On the
+/// title's thread, now: the frame's count, what is said of it, and which
+/// textures the planes show (the title's plane descriptions live only for
+/// the call). Queued behind every call before it, on `larp-submit-ahead`:
+/// what the queues hold run (as at the present before), then the host's
+/// present, so the host queues get the same work in the same order. The
+/// next present waits until this one has run (`push_present`).
+fn present_ahead(planes: u32, plane_parameters: *const Plane) {
+    let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    let total_draws = crate::draw::drawn();
+    if frame.is_power_of_two() {
+        let (draws, dispatches) = crate::list::take_counts();
+        let (drawn, dispatched) = {
+            static DRAWN: AtomicU64 = AtomicU64::new(0);
+            static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+            let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
+            (
+                since(&DRAWN, total_draws),
+                since(&DISPATCHED, crate::draw::dispatched()),
+            )
+        };
+        tracing::debug!(
+            frame,
+            draws,
+            drawn,
+            dispatches,
+            dispatched,
+            "present: draws and dispatches since the last line, and those run on the host (queued ahead)"
+        );
+        if frame >= 256 {
+            let (hits, misses) = crate::shader_cache::counts();
+            tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
+        }
+    }
+    let world = crate::draw::presented(total_draws);
+    crate::capture::frame_drew(frame, world);
+    let mut shown = None;
+    if planes > 0 && !plane_parameters.is_null() {
+        // SAFETY: the title passes `planes` plane descriptions.
+        let all = unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) };
+        // As in [`present`]: the HDR10 scene plane is the base.
+        const HDR10_COLOUR_SPACE: u32 = 12;
+        let base = all
+            .iter()
+            .position(|p| p.colour_space == HDR10_COLOUR_SPACE && p.count > 0 && !p.resources.is_null())
+            .unwrap_or(0);
+        if let Some(plane) = all.get(base)
+            && plane.count > 0
+            && !plane.resources.is_null()
+            // SAFETY: the plane lists `count` resources.
+            && let resource = unsafe { *plane.resources }
+            && let Some(texture) = crate::resource::host_side(resource)
+        {
+            let over: Vec<_> = all
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != base)
+                // SAFETY: each plane lists `count` resources.
+                .filter_map(|(_, plane)| unsafe {
+                    (plane.count > 0 && !plane.resources.is_null())
+                        .then(|| crate::resource::host_copy(*plane.resources))
+                        .flatten()
+                })
+                .collect();
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = resource;
+            shown = Some(Shown {
+                texture,
+                over,
+                #[cfg(feature = "diagnostics")]
+                resource: resource as usize,
+            });
+        }
+    }
+    // The present's start where the title makes it; its end where the host's is made.
+    let reflex = if shown.is_some() { crate::reflex::present_begin() } else { 0 };
+    crate::submitahead::push_present(move || {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::present_begins();
+        #[cfg(feature = "diagnostics")]
+        crate::passrec::present_begins();
+        if crate::host::late() {
+            release_held(false, Releaser::Present);
+        }
+        if WAITING_LEN.load(Ordering::Acquire) != 0 {
+            AT_PRESENT[P_HELD].fetch_add(1, Ordering::Relaxed);
+        }
+        release_held(true, Releaser::Present);
+        if let Some(shown) = shown
+            && let Some(host) = crate::host::host()
+        {
+            let made = host.present(&shown.texture.0, &shown.over, frame);
+            crate::reflex::present_end(reflex);
+            #[cfg(feature = "diagnostics")]
+            blinks(frame, shown.resource as This, made, total_draws);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = made;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::passrec::presented(frame);
+        if let Some(hook) = ON_PRESENT.get() {
+            hook();
+        }
+    });
+}
+
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.
 #[cfg(feature = "diagnostics")]
