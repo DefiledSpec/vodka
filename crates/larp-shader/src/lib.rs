@@ -130,6 +130,7 @@ pub fn sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LARP_ABI_WIDE_LOADS",
     "LARP_ADA_FEEDBACK",
+    "LARP_BATCH_LANE_READS",
     "LARP_BINDLESS_WIDE",
     "LARP_BOUNDED_ROOT_BYTES",
     "LARP_BUNDLE_TABLE_SRVS",
@@ -138,6 +139,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_COHERENT_VIEWS",
     "LARP_EARLY_DEPTH_RECOVER",
     "LARP_EXACT_VIEW_ID",
+    "LARP_EXCHANGE_BANKS",
+    "LARP_EXCHANGE_COALESCE",
     "LARP_EXEC_CLEANUP",
     "LARP_EXEC_EDGES",
     "LARP_F16_NATIVE",
@@ -165,6 +168,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_NO_LIVE_QUADS",
     "LARP_PACKED_SHIFTS",
     "LARP_PAIRED_SHADOWS",
+    "LARP_PAIRED_SHADOW_ROUTES",
     "LARP_PINGPONG_EXCHANGE",
     "LARP_PIXEL_WAVE_SKIP",
     "LARP_PLAIN_INTS",
@@ -182,6 +186,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADOW_CS_RELIEF",
     "LARP_STAGE_WEIGHTS",
     "LARP_UNIFIED_ABI_PLANNER",
+    "LARP_UNSPILL_SINGLES",
     "LARP_WAVE32_INTRINSICS",
     "LARP_WAVE_FAST_SKIP",
     "LARP_WAVE_UNIFORM_OPT",
@@ -189,13 +194,68 @@ pub const SWITCHES: &[&str] = &[
 
 /// Keep the paired-code allocator fallback and the three paired shadow routes
 /// independently reversible via `LARP_PAIRED_SHADOWS=0` (adapted from
-/// @frizzynero / nerofrizzy/Whiskey v0.1.1).
+/// @frizzynero / nerofrizzy/Whiskey v0.1.1). The umbrella; its two parts
+/// are [`paired_shadow_routes`] and [`unspill_singles`].
 pub(crate) fn paired_shadows() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         !std::env::var("LARP_PAIRED_SHADOWS")
             .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
     })
+}
+
+/// The paired shadow routes alone (`LARP_PAIRED_SHADOW_ROUTES`, default on; off with
+/// the umbrella): `CS_ShadowRenderTiledCascadesCB` / `AlphaCB` in lane pairs instead of
+/// their #432 stripped form, the constant-cost RT classifier in lane pairs instead of
+/// `WaveWide` (`emit::by_hash::rule_of`).
+pub(crate) fn paired_shadow_routes() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| part_switch(paired_shadows(), std::env::var("LARP_PAIRED_SHADOW_ROUTES").ok().as_deref()))
+}
+
+/// The paired-code allocator fallback alone (`LARP_UNSPILL_SINGLES`, default on; off with
+/// the umbrella): when the scalar-spill webs do not all get a pair of codes, every parked
+/// lane gets a single code instead of the program keeping its lane spills (`ir::unspill`).
+pub(crate) fn unspill_singles() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| part_switch(paired_shadows(), std::env::var("LARP_UNSPILL_SINGLES").ok().as_deref()))
+}
+
+/// A part of an umbrella switch: on when the umbrella is and its own variable is not
+/// off (`0` / `off` / `false`; unset is on).
+pub(crate) fn part_switch(umbrella: bool, own: Option<&str>) -> bool {
+    umbrella
+        && !own.map(str::trim).is_some_and(|s| s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
+}
+
+#[cfg(test)]
+mod part_switch_tests {
+    use super::{SWITCHES, part_switch};
+
+    #[test]
+    fn a_part_is_off_with_its_umbrella_or_on_its_own() {
+        assert!(part_switch(true, None));
+        assert!(part_switch(true, Some("1")));
+        for off in ["0", "off", "FALSE", " 0 "] {
+            assert!(!part_switch(true, Some(off)), "{off:?}");
+        }
+        assert!(!part_switch(false, None));
+        assert!(!part_switch(false, Some("1")));
+    }
+
+    #[test]
+    fn the_parts_key_the_cache_and_the_list_stays_sorted() {
+        for part in [
+            "LARP_EXCHANGE_BANKS",
+            "LARP_EXCHANGE_COALESCE",
+            "LARP_BATCH_LANE_READS",
+            "LARP_PAIRED_SHADOW_ROUTES",
+            "LARP_UNSPILL_SINGLES",
+        ] {
+            assert!(SWITCHES.contains(&part), "{part}");
+        }
+        assert!(SWITCHES.windows(2).all(|w| w[0] < w[1]));
+    }
 }
 
 #[cfg(test)]

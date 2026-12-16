@@ -3859,7 +3859,7 @@ impl<'a> Lower<'a> {
                                 }
                                 let explicit_batch = super::by_hash::current_lowering().batch;
                                 let auto_batch = !explicit_batch
-                                    && Self::ping_pong_exchange_enabled()
+                                    && Self::batch_lane_reads_enabled()
                                     && !LOCAL_WAVES.get();
                                 if (explicit_batch || auto_batch) && group > 32 {
                                     let raw_most = p
@@ -4955,8 +4955,10 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
         let mesh_shape = self.mesh_shape_now();
+        // (`LARP_EXCHANGE_BANKS` off: every exchange in bank 0, its trailing barrier kept)
+        let banks = Self::exchange_banks_enabled();
         if let Some(stride) = self.exchange_bank_stride {
-            if self.exchange_bank_pairs >= 2 && self.exchange_sites.len() >= 2 {
+            if Self::exchange_coalesce_enabled() && self.exchange_bank_pairs >= 2 && self.exchange_sites.len() >= 2 {
                 self.s.m.coalesce_exchanges(
                     self.exchange_bank_pairs,
                     &self.exchange_sites,
@@ -4964,11 +4966,14 @@ impl<'a> Lower<'a> {
                     &mut self.exchange_trailing_syncs,
                 );
             }
-            self.s
-                .m
-                .ping_pong_exchanges(stride, &self.exchange_bank_adds, &self.exchange_trailing_syncs);
+            if banks {
+                self.s
+                    .m
+                    .ping_pong_exchanges(stride, &self.exchange_bank_adds, &self.exchange_trailing_syncs);
+            }
         }
         if let Some(stride) = self.gone_bank_stride
+            && banks
             && !self.gone_trailing_syncs.is_empty()
         {
             self.s
@@ -4976,6 +4981,7 @@ impl<'a> Lower<'a> {
                 .ping_pong_exchanges(stride, &self.gone_bank_adds, &self.gone_trailing_syncs);
         }
         if let Some(stride) = self.batch_bank_stride
+            && banks
             && !self.batch_trailing_syncs.is_empty()
         {
             self.s
@@ -7034,6 +7040,37 @@ impl<'a> Lower<'a> {
                 !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
             }
             Err(_) => true,
+        })
+    }
+
+    /// `LARP_PINGPONG_EXCHANGE`'s bank alternation (`LARP_EXCHANGE_BANKS`, default on; off
+    /// with the umbrella): the exchange, `gone` and batch dwords alternate between two banks
+    /// and the trailing WAR barriers go (`bitcode::Module::ping_pong_exchanges`). Off, the
+    /// banks stay laid out but bank 0 serves every exchange and every trailing barrier stays.
+    fn exchange_banks_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            crate::part_switch(Self::ping_pong_exchange_enabled(), std::env::var("LARP_EXCHANGE_BANKS").ok().as_deref())
+        })
+    }
+
+    /// `LARP_PINGPONG_EXCHANGE`'s coalescing (`LARP_EXCHANGE_COALESCE`, default on; off with
+    /// the umbrella): same-block exchanges share one barrier
+    /// (`bitcode::Module::coalesce_exchanges`).
+    fn exchange_coalesce_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            crate::part_switch(Self::ping_pong_exchange_enabled(), std::env::var("LARP_EXCHANGE_COALESCE").ok().as_deref())
+        })
+    }
+
+    /// `LARP_PINGPONG_EXCHANGE`'s batched lane reads (`LARP_BATCH_LANE_READS`, default on;
+    /// off with the umbrella): a block's `v_readlane_b32` of one lane go through LDS behind
+    /// one pair of barriers ([`Self::lane_reads`]) without a `by_hash::BATCHED_LANE_READS` rule.
+    fn batch_lane_reads_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            crate::part_switch(Self::ping_pong_exchange_enabled(), std::env::var("LARP_BATCH_LANE_READS").ok().as_deref())
         })
     }
 

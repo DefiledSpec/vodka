@@ -824,7 +824,7 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 
 fn rule_of(h: u64) -> Option<Rule> {
     if matches!(h, 0x922e1d0ee1e19a85 | 0xbe6ce5d849d51127 | 0x2620_6188_6907_2a85)
-        && !crate::paired_shadows()
+        && !crate::paired_shadow_routes()
     {
         return (h == 0x2620_6188_6907_2a85).then_some(Rule::WaveWide);
     }

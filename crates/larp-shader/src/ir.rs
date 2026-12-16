@@ -511,7 +511,7 @@ fn unspill(
             }
             singles
         }
-        None if !crate::paired_shadows() => return Vec::new(),
+        None if !crate::unspill_singles() => return Vec::new(),
         None => {
             webs.clear();
             let Some(singles) = single_codes(free) else {
