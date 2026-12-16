@@ -129,30 +129,38 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// With `VODKA_SUBMIT_STATS` ([`stats`]): the place timed before this
+    /// one, timed again when the guard goes.
+    timed: Option<Option<Place>>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let timed = stats::enter(place);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let timed = stats::enter(Place::Lock);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if let Some(outer) = self.timed.take() {
+            stats::leave(outer);
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +175,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    stats::to(place);
     if !larp_tracy::ON {
         return;
     }
@@ -192,4 +201,304 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+/// `VODKA_SUBMIT_STATS` (`crate::perf_flags::submit_stats`): where the
+/// submitting threads' time goes, by the places and stages above, the
+/// per-list loop's parts ([`stats::Part`]) and the steps by kind
+/// ([`stats::Step`]). A `submit stats:` line with the frame line
+/// ([`stats::line`]).
+pub(crate) mod stats {
+    use super::Place;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    const PLACES: usize = Place::FrameWait as usize + 1;
+
+    const PLACE_NAMES: [&str; PLACES] = [
+        "lock",
+        "plan",
+        "blocked",
+        "sweep",
+        "begin",
+        "ask_once",
+        "steps",
+        "preludes",
+        "flush",
+        "snapshots",
+        "pieces_send",
+        "texture_send",
+        "small_send",
+        "card_before",
+        "execute",
+        "after",
+        "sync",
+        "queue",
+        "join",
+        "most",
+        "land",
+        "release",
+        "present",
+        "signal",
+        "wait",
+        "frame_wait",
+    ];
+
+    /// Per place: nanoseconds, entries.
+    static PLACE_NS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+    static PLACE_N: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+
+    /// A step of a list's submission (`crate::host`'s `Step`), by kind and
+    /// by where it was done.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Step {
+        /// A title buffer copy on the CPU.
+        Copy,
+        /// A title buffer copy planned for the card.
+        CopyCard,
+        /// A fill of upload memory on the CPU.
+        Fill,
+        /// A fill planned for the card.
+        FillCard,
+        /// A plain refresh gathered.
+        Refresh,
+        /// An exact refresh gathered.
+        Exact,
+        /// Work that may write title memory (with the flush before it).
+        Run,
+        /// Host work.
+        Host,
+        /// Host work reading title memory.
+        HostRead,
+        /// Shader writes declared.
+        GpuWrite,
+        /// Shader writes declared after the copy's pending refresh was
+        /// done (`flush_one`).
+        GpuWriteFlush,
+    }
+
+    const STEPS: usize = Step::GpuWriteFlush as usize + 1;
+    const STEP_NAMES: [&str; STEPS] = [
+        "copy",
+        "copy_card",
+        "fill",
+        "fill_card",
+        "refresh",
+        "exact",
+        "run",
+        "host",
+        "host_read",
+        "gpu_write",
+        "gpu_write_flush",
+    ];
+    static STEP_NS: [AtomicU64; STEPS] = [const { AtomicU64::new(0) }; STEPS];
+    static STEP_N: [AtomicU64; STEPS] = [const { AtomicU64::new(0) }; STEPS];
+
+    /// A part of the per-list loop of `Host::submit`.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Part {
+        /// A list's `run_deferred`, whole.
+        Deferred,
+        /// Of it, before the steps (fills held for the close, clears).
+        BeforeSteps,
+        /// The list's planned fills' wait.
+        FillWait,
+        /// After the steps until the maintenance is recorded: prelude
+        /// fills, folded barriers.
+        Prelude,
+        /// `flush_prelude`: maintenance recorded on the title's list or a
+        /// small list of its own (opened, recorded, closed).
+        FlushPrelude,
+        /// A parked title list's native `Close` (`finish_pending_close`),
+        /// wherever it runs.
+        Close,
+        /// The rest of a list's turn (zones, the profile's marks, the
+        /// list's place in the send, a close that was not parked).
+        Rest,
+        /// `Batch::flush`: the refreshes gathered, done (all of a
+        /// submission's, or before a step that writes title memory).
+        Flush,
+        // The submission's sends around its lists (the "small_send" stage
+        // and its first drain), one by one:
+        /// `Host::heap_send`: the fed heap's writes recorded.
+        HeapSend,
+        /// `Host::pieces_send`.
+        PiecesSend,
+        /// `Host::small_send`: taken buffers' and objects' bytes recorded.
+        SmallSend,
+        /// `CopyBatch::flush`: the copy list closed and sent.
+        CopyFlush,
+        /// `Host::signal_copies`.
+        SignalCopies,
+        /// `VODKA_EARLY_PRELUDE` / `VODKA_EARLY_MIPS`: the copy queue
+        /// waited for and the held layer lists sent early.
+        EarlySend,
+        /// `crate::sparse::send` and `crate::poolheap::send`.
+        TileSends,
+        /// Every `ExecuteCommandLists` through `crate::residency`, on any
+        /// thread and queue (also inside the parts above).
+        Ecl,
+    }
+
+    const PARTS: usize = Part::Ecl as usize + 1;
+    const PART_NAMES: [&str; PARTS] = [
+        "deferred",
+        "before_steps",
+        "fill_wait",
+        "prelude",
+        "flush_prelude",
+        "close",
+        "rest",
+        "batch_flush",
+        "heap_send",
+        "pieces_send",
+        "small_send",
+        "copy_flush",
+        "signal_copies",
+        "early_send",
+        "tile_sends",
+        "ecl",
+    ];
+
+    /// The frame number at the last line ([`line`]): the counts are of the
+    /// whole interval between lines.
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    static PART_NS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
+    static PART_N: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
+
+    thread_local! {
+        /// The place or stage this thread is timing, since when.
+        static TIMING: Cell<Option<(Place, Instant)>> = const { Cell::new(None) };
+    }
+
+    #[inline]
+    pub(crate) fn on() -> bool {
+        crate::perf_flags::submit_stats()
+    }
+
+    fn charge(place: Place, ns: u64) {
+        PLACE_NS[place as usize].fetch_add(ns, Ordering::Relaxed);
+    }
+
+    fn ns(from: Instant, to: Instant) -> u64 {
+        to.saturating_duration_since(from).as_nanos() as u64
+    }
+
+    /// `place` entered: the place this thread was timing stops, `place`
+    /// starts. The place it stopped, for [`leave`].
+    pub(super) fn enter(place: Place) -> Option<Option<Place>> {
+        if !on() {
+            return None;
+        }
+        let now = Instant::now();
+        PLACE_N[place as usize].fetch_add(1, Ordering::Relaxed);
+        let outer = TIMING.with(|t| t.replace(Some((place, now))));
+        Some(outer.map(|(p, since)| {
+            charge(p, ns(since, now));
+            p
+        }))
+    }
+
+    /// The place entered last is left: `outer` goes on.
+    pub(super) fn leave(outer: Option<Place>) {
+        let now = Instant::now();
+        TIMING.with(|t| {
+            if let Some((p, since)) = t.get() {
+                charge(p, ns(since, now));
+            }
+            t.set(outer.map(|p| (p, now)));
+        });
+    }
+
+    /// The next stage, inside a place this thread is timing.
+    pub(super) fn to(place: Place) {
+        if !on() {
+            return;
+        }
+        TIMING.with(|t| {
+            if let Some((p, since)) = t.get() {
+                let now = Instant::now();
+                charge(p, ns(since, now));
+                PLACE_N[place as usize].fetch_add(1, Ordering::Relaxed);
+                t.set(Some((place, now)));
+            }
+        });
+    }
+
+    /// A clock read when on.
+    #[inline]
+    pub(crate) fn start() -> Option<Instant> {
+        if on() { Some(Instant::now()) } else { None }
+    }
+
+    /// A step done since `started` ([`start`]).
+    #[inline]
+    pub(crate) fn step(kind: Step, started: Option<Instant>) {
+        if let Some(at) = started {
+            STEP_NS[kind as usize].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            STEP_N[kind as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A step's time, counted by its kind when the guard goes (the kind
+    /// may change on the way: a copy found planned for the card).
+    pub(crate) struct StepTimer {
+        at: Option<Instant>,
+        pub(crate) kind: Step,
+    }
+
+    impl StepTimer {
+        #[inline]
+        pub(crate) fn new(kind: Step) -> Self {
+            Self { at: start(), kind }
+        }
+    }
+
+    impl Drop for StepTimer {
+        #[inline]
+        fn drop(&mut self) {
+            step(self.kind, self.at);
+        }
+    }
+
+    /// A part of the loop done since `started` ([`start`]).
+    #[inline]
+    pub(crate) fn part(part: Part, started: Option<Instant>) {
+        if let Some(at) = started {
+            PART_NS[part as usize].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            PART_N[part as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The line, with the frame line: per frame, the ms and count of each
+    /// place or stage, part and step kind that had any.
+    pub(crate) fn line(frames: f64) {
+        if !on() || frames <= 0.0 {
+            return;
+        }
+        // The caller's `frames` are the meter's last second; the counts are
+        // of the whole interval since the last line.
+        let now = crate::frame::current();
+        let last = LAST_FRAME.swap(now, Ordering::Relaxed);
+        let frames = if last != 0 && now > last { (now - last) as f64 } else { frames };
+        let take = |ns: &[AtomicU64], n: &[AtomicU64], names: &[&str]| {
+            use std::fmt::Write;
+            let mut out = String::new();
+            for (i, name) in names.iter().enumerate() {
+                let (t, c) = (ns[i].swap(0, Ordering::Relaxed), n[i].swap(0, Ordering::Relaxed));
+                if t == 0 && c == 0 {
+                    continue;
+                }
+                let _ = write!(out, " {name}={:.3}ms/{:.1}", t as f64 / 1e6 / frames, c as f64 / frames);
+            }
+            out
+        };
+        let places = take(&PLACE_NS, &PLACE_N, &PLACE_NAMES);
+        let parts = take(&PART_NS, &PART_N, &PART_NAMES);
+        let steps = take(&STEP_NS, &STEP_N, &STEP_NAMES);
+        tracing::info!(
+            "submit stats (VODKA_SUBMIT_STATS), a frame over {frames:.0} frames (ms/count): places and stages:{places} | per-list loop:{parts} | steps:{steps}"
+        );
+    }
 }

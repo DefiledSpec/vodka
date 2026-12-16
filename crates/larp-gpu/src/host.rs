@@ -11788,16 +11788,27 @@ impl Host {
         if !own {
             // Overlap the first drain with title preparation. Own submissions
             // have no title work to overlap and use only the final drain.
+            use crate::submitzones::stats::{Part as StatPart, part as stat_part, start as stat_start};
             if crate::heapfeed::queued() {
                 crate::submitzones::to(crate::submitzones::Place::SmallSend);
+                let stat_at = stat_start();
                 self.heap_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
+                stat_part(StatPart::HeapSend, stat_at);
             }
+            let stat_at = stat_start();
             self.pieces_send(&mut copy_batch);
+            stat_part(StatPart::PiecesSend, stat_at);
             if crate::shadow::owned_sends_waiting() {
+                let stat_at = stat_start();
                 self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
+                stat_part(StatPart::SmallSend, stat_at);
             }
+            let stat_at = stat_start();
             copy_batch.flush(self, this_submission);
+            stat_part(StatPart::CopyFlush, stat_at);
+            let stat_at = stat_start();
             self.signal_copies();
+            stat_part(StatPart::SignalCopies, stat_at);
             // `VODKA_EARLY_MIPS` / `VODKA_EARLY_PRELUDE`: the layer's lists
             // made so far go to the graphics queue now, ahead of this
             // submission's lists as when held, instead of waiting for its
@@ -11818,10 +11829,12 @@ impl Host {
                 if (mips || crate::perf_flags::early_prelude()) && !prelude.is_empty() {
                     EARLY_SENDS[0].fetch_add(1, Ordering::Relaxed);
                     EARLY_SENDS[1].fetch_add(prelude.lists.len() as u64, Ordering::Relaxed);
+                    let stat_at = stat_start();
                     // Behind the copy queue's copies so far, as at the
                     // submission's own send: the held lists may read them.
                     self.behind_copies(crate::queues::GRAPHICS);
                     self.flush_prelude_sends(prelude);
+                    stat_part(StatPart::EarlySend, stat_at);
                 }
             }
         }
@@ -11916,8 +11929,10 @@ impl Host {
             }
             Some(waits)
         });
+        use crate::submitzones::stats::{Part as StatPart, part as stat_part, start as stat_start};
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
+            let stat_at = stat_start();
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
@@ -11939,9 +11954,13 @@ impl Host {
                     settled += waited;
                 }
             }
+            stat_part(StatPart::FillWait, stat_at);
+            let stat_at = stat_start();
             list.run_deferred(&mut batch);
+            stat_part(StatPart::Deferred, stat_at);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
+            let stat_at = stat_start();
             #[cfg(feature = "diagnostics")]
             if let Some(firsts) = &mut firsts {
                 firsts.push(lists.len());
@@ -11969,9 +11988,12 @@ impl Host {
             let separate = firsts.is_some();
             #[cfg(not(feature = "diagnostics"))]
             let separate = false;
+            stat_part(StatPart::Prelude, stat_at);
             let standalone = if send_title_list || write_mark || separate {
                 let tail = title_tail.take();
+                let stat_at = stat_start();
                 let standalone = self.flush_prelude(queue, this_submission, &mut prelude, tail, &mut lists);
+                stat_part(StatPart::FlushPrelude, stat_at);
                 if let Some(title) = tail {
                     title.finish_pending_close();
                 }
@@ -11979,6 +12001,7 @@ impl Host {
             } else {
                 false
             };
+            let stat_at = stat_start();
             if i == 0 || standalone {
                 crate::cardzones::layers_before(i, queue);
             }
@@ -11997,6 +12020,7 @@ impl Host {
                 crate::gpuprofile::title_list(list, queue);
                 lists.push(Some((*list.list).clone()));
             }
+            stat_part(StatPart::Rest, stat_at);
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
                 title_tail = Some(*list);
             } else {
@@ -12106,19 +12130,27 @@ impl Host {
         crate::shadow::object_check_sweep();
         // Take the pieces and their mappings alongside the other late uploads.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+        let stat_at = stat_start();
         self.pieces_send(&mut copy_batch);
+        stat_part(StatPart::PiecesSend, stat_at);
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::shadow::owned_sends_waiting() {
+            let stat_at = stat_start();
             self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
+            stat_part(StatPart::SmallSend, stat_at);
         }
         // Drain the fed-heap writes announced during preparation. The
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
+            let stat_at = stat_start();
             self.heap_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
+            stat_part(StatPart::HeapSend, stat_at);
         }
+        let stat_at = stat_start();
         copy_batch.flush(self, this_submission);
+        stat_part(StatPart::CopyFlush, stat_at);
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
@@ -12128,7 +12160,10 @@ impl Host {
         let mut cut_executed = CutExecuted::executed(this_submission);
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
+        let stat_at = stat_start();
         self.signal_copies();
+        stat_part(StatPart::SignalCopies, stat_at);
+        let stat_at = stat_start();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -12136,6 +12171,7 @@ impl Host {
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
+        stat_part(StatPart::TileSends, stat_at);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
@@ -12948,7 +12984,9 @@ impl HostList {
 
     fn finish_pending_close(&self) {
         if self.pending_close() {
+            let stat_at = crate::submitzones::stats::start();
             self.close_native();
+            crate::submitzones::stats::part(crate::submitzones::stats::Part::Close, stat_at);
             self.pending_close.store(false, Ordering::Relaxed);
             PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed);
         }
@@ -14777,6 +14815,8 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         let _zone = larp_tracy::zone!("steps of a list");
+        use crate::submitzones::stats::{Step as StatStep, StepTimer};
+        let stat_at = crate::submitzones::stats::start();
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
         {
@@ -14806,7 +14846,19 @@ impl HostList {
         if self.has_dirty(DIRTY_CARD_CLOSED) {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        crate::submitzones::stats::part(crate::submitzones::stats::Part::BeforeSteps, stat_at);
         for step in &self.deferred().copies {
+            // `VODKA_SUBMIT_STATS`: the step's time by kind.
+            let mut stat = StepTimer::new(match step {
+                Step::Copy(..) => StatStep::Copy,
+                Step::Fill(..) => StatStep::Fill,
+                Step::Refresh(..) => StatStep::Refresh,
+                Step::Exact(..) => StatStep::Exact,
+                Step::Run(_) => StatStep::Run,
+                Step::Host(_) => StatStep::Host,
+                Step::HostRead(..) => StatStep::HostRead,
+                Step::GpuWrite(..) => StatStep::GpuWrite,
+            });
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
                 use larp_tracy::location as at;
@@ -14854,6 +14906,7 @@ impl HostList {
                         }
                         #[cfg(feature = "diagnostics")]
                         crate::safecopy::count_step(made, crate::safecopy::how::CARD, len);
+                        stat.kind = StatStep::CopyCard;
                         continue;
                     }
                     batch.title_written();
@@ -14890,6 +14943,7 @@ impl HostList {
                         FILL_LATE[4].fetch_add(len as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         crate::safecopy::count_step(made, crate::safecopy::how::CARD, len);
+                        stat.kind = StatStep::FillCard;
                         continue;
                     }
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
@@ -14984,6 +15038,7 @@ impl HostList {
                     if batch.has(shadow) {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RefreshOne);
                         batch.flush_one(shadow);
+                        stat.kind = StatStep::GpuWriteFlush;
                     }
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
@@ -15045,6 +15100,15 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: FastMap<usize, usize>,
+}
+
+/// `VODKA_SUBMIT_STATS`: a [`Batch::flush`]'s time, counted when it goes.
+struct StatFlush(Option<std::time::Instant>);
+
+impl Drop for StatFlush {
+    fn drop(&mut self) {
+        crate::submitzones::stats::part(crate::submitzones::stats::Part::Flush, self.0);
+    }
 }
 
 /// What a batch has gathered for one copy.
@@ -15190,6 +15254,8 @@ impl Batch {
 
     fn flush(&mut self) {
         let _zone = larp_tracy::zone!("flush: refreshes");
+        let stat_at = crate::submitzones::stats::start();
+        let _stat = StatFlush(stat_at);
         self.index.reuse();
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
@@ -16436,6 +16502,7 @@ impl Meter {
             self.intervals_line();
             crate::submitahead::line(frames);
             early_sends_line(frames);
+            crate::submitzones::stats::line(frames);
             crate::reflex::line();
             crate::draw::heap_pass_line();
             crate::rt::build_line();
