@@ -89,6 +89,7 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     COPY_RUNS,
     COPIES_ON_GRAPHICS,
     GPU_TIMING,
+    GPU_PROFILE,
     SERIAL_FRAMES,
     PRESENT_GATE_WAIT,
     RT_FULL_BARRIERS,
@@ -177,6 +178,28 @@ pub(crate) fn gpu_timing() -> bool {
     *ON.get_or_init(|| {
         let on = opt_in(std::env::var(GPU_TIMING).ok().as_deref());
         tracing::info!(on, "perf: card timestamps around barrier calls ({GPU_TIMING})");
+        on
+    })
+}
+
+const GPU_PROFILE: &str = "VODKA_GPU_PROFILE";
+
+/// `VODKA_GPU_PROFILE=1`, a measurement (default off): a timestamp of the
+/// card's between every two lists of every `ExecuteCommandLists` the layer
+/// makes, on every queue (graphics, compute, copy), and around the layer's
+/// work inside the title's lists (ray-tracing builds, upscalers,
+/// sharpening); read by a thread of its own a few frames later (nothing
+/// waits for them), and a `gpu profile:` block every ~10 s: each queue's
+/// busy and idle time a frame, the heaviest lists by title submission or
+/// by the layer's name for them with their draws and dispatches, and where
+/// the queues stood idle (`crate::gpuprofile`). Costs one small list more
+/// on the card per list sent. Read once.
+#[inline]
+pub(crate) fn gpu_profile() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(GPU_PROFILE).ok().as_deref());
+        tracing::info!(on, "perf: card timestamps between every list sent, on every queue ({GPU_PROFILE})");
         on
     })
 }

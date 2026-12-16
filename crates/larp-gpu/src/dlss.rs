@@ -1917,6 +1917,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
+                let _profiled = crate::gpuprofile::section(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
                 let wtv = guides.view.map(|v| v.world_to_view);
                 let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
@@ -1987,6 +1988,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             };
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             crate::cardzones::own(list, "layer: DLSS upscale");
+            let _profiled = crate::gpuprofile::section(list, "layer: DLSS upscale");
             let sr_reset = reset || crate::rr::switching(false);
             let sr_reactive = bias_mask::for_dispatch(false, reactive, None);
             let result = {

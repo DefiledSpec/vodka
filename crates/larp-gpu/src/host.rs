@@ -2694,6 +2694,9 @@ pub(crate) struct HostList {
     /// `VODKA_GPU_TIMING`: its barrier calls' timestamps
     /// (`crate::barriers::gputime`).
     pub(crate) bar_times: crate::barriers::gputime::OnList,
+    /// `VODKA_GPU_PROFILE`: who submitted it, what was recorded into it,
+    /// and its sections' timestamps (`crate::gpuprofile`).
+    pub(crate) prof: crate::gpuprofile::OnList,
     /// A logically closed title recording whose worker left the native list
     /// open. Only the submitter can append commands after that handoff.
     pending_close: std::sync::atomic::AtomicBool,
@@ -8162,6 +8165,7 @@ impl Host {
                 copy_run: Mutex::default(),
                 copy_run_open: std::sync::atomic::AtomicBool::new(false),
                 bar_times: crate::barriers::gputime::OnList::default(),
+                prof: crate::gpuprofile::OnList::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicU16::new(0),
                 _alive: Counted::new(),
@@ -8709,6 +8713,7 @@ impl Host {
                     counts[2 * copy.class as usize + 1] += len;
                 });
                 list.Close()?;
+                crate::gpuprofile::name_list(&*list, "layer: copy-queue uploads (fed heap, taken buffers, buffer objects)");
                 if crate::perf_flags::copy_gate() {
                     crate::residency::execute(&self.copy_queue, &[Some((*list).clone())]);
                 } else {
@@ -10579,6 +10584,7 @@ impl Host {
                         read_backs(flight.lists[i].host());
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
                         crate::barriers::gputime::landed(flight.lists[i].host());
+                        crate::gpuprofile::landed(flight.lists[i].host());
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     if let Some(card) = flight.card {
@@ -10808,6 +10814,16 @@ impl Host {
             clock.waits[queue].notify_one();
         }
         true
+    }
+
+    /// The host queue (`crate::queues`) that is the queue at `raw`, if one is.
+    pub(crate) fn host_queue_of(&self, raw: usize) -> Option<usize> {
+        self.queues.iter().position(|q| q.as_raw() as usize == raw)
+    }
+
+    /// Whether the queue at `raw` is the copy queue.
+    pub(crate) fn is_copy_queue(&self, raw: usize) -> bool {
+        self.copy_queue.as_raw() as usize == raw
     }
 
     /// What host queue `queue`'s clock reads now, the clock its lists'
@@ -11287,6 +11303,7 @@ impl Host {
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        crate::gpuprofile::name_list(list, "layer: frame generation's list or a pass over the presented picture");
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
             crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
@@ -11759,6 +11776,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                crate::gpuprofile::title_list(list, queue);
                 lists.push(Some((*list.list).clone()));
             }
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
@@ -12731,6 +12749,7 @@ impl HostList {
     fn close_native(&self) {
         self.flush_pending_barriers();
         crate::barriers::gputime::close(self);
+        crate::gpuprofile::close(self);
         if self.has_gpu_work() {
             crate::cardzones::close(self);
         } else {
@@ -12845,6 +12864,7 @@ impl HostList {
             self.copy_run.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.bar_times.reset();
+        self.prof.reset();
         self.indirect_epoch.store(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
@@ -13614,6 +13634,16 @@ impl HostList {
     pub(crate) fn used_pipeline(&self, name: &std::sync::Arc<str>) {
         self.mark_dirty(DIRTY_PIPELINES);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::clone(name));
+    }
+
+    /// `VODKA_GPU_PROFILE`: how many pipelines the list binds, and the
+    /// first (`crate::gpuprofile`).
+    pub(crate) fn pipelines_hint(&self) -> (usize, Option<std::sync::Arc<str>>) {
+        if !self.has_dirty(DIRTY_PIPELINES) {
+            return (0, None);
+        }
+        let pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        (pipelines.len(), pipelines.first().cloned())
     }
 
     /// Notes a static layer pipeline label on the list.
@@ -15969,6 +15999,7 @@ impl Meter {
         crate::list::thin_frame(now);
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::gpuprofile::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
