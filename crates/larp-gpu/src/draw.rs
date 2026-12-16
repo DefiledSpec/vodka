@@ -1597,6 +1597,87 @@ impl PromotedStageCache {
     }
 }
 
+/// `VODKA_PROMOTED_RECHECK` (`crate::perf_flags::promoted_recheck`) since the last
+/// `promoted records:` line: promoted binds whose record was read again at their list's
+/// submission; of them, records the title had written again since the bind; of those, a
+/// constant view that now names other bytes (or no longer a constant view, or one now);
+/// records not readable at the submission.
+static PROMOTED_RECHECK: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `VODKA_PROMOTED_RECHECK`: at the submission of `list`, the view record at `handle` is
+/// read again (through the kernel-safe title read) and compared with `words`, what the bind
+/// read when it was translated ([`PROMOTED_RECHECK`]). Measures only.
+fn promoted_recheck(list: &HostList, handle: u64, words: [u64; 4]) {
+    list.defer_host(move || {
+        PROMOTED_RECHECK[0].fetch_add(1, Ordering::Relaxed);
+        let mut now = [0u64; 4];
+        // SAFETY: `now` is 32 bytes of plain data.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(now.as_mut_ptr().cast::<u8>(), 32) };
+        if !crate::host::read_title(handle as *const u8, bytes) {
+            PROMOTED_RECHECK[3].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if now == words {
+            return;
+        }
+        PROMOTED_RECHECK[1].fetch_add(1, Ordering::Relaxed);
+        let constant = |w: [u64; 4]| match crate::descriptor::record_from_words(w) {
+            Some(crate::descriptor::DecodedRecord::Constant(address, size)) => Some((address, size)),
+            _ => None,
+        };
+        let (then, at_submission) = (constant(words), constant(now));
+        if then != at_submission {
+            PROMOTED_RECHECK[2].fetch_add(1, Ordering::Relaxed);
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    handle = format_args!("{handle:#x}"),
+                    bound = ?then,
+                    now = ?at_submission,
+                    "promoted records: a constant view record was written again between its promoted bind and the \
+                     list's submission; the card reads what the bind named (VODKA_PROMOTED_RECHECK, the first 8 are said)"
+                );
+            }
+        }
+    });
+}
+
+/// The `promoted records:` line ([`PROMOTED_RECHECK`]), about every ten seconds, with
+/// `VODKA_PROMOTED_RECHECK` only.
+pub(crate) fn promoted_recheck_line() {
+    if !crate::perf_flags::promoted_recheck() {
+        return;
+    }
+    static SINCE: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let frame = crate::queue::presented();
+    let Some((then, then_frame)) = *since else {
+        *since = Some((now, frame));
+        PROMOTED_RECHECK.iter().for_each(|c| c.store(0, Ordering::Relaxed));
+        return;
+    };
+    let secs = now.duration_since(then).as_secs_f64();
+    if secs < 9.5 {
+        return;
+    }
+    *since = Some((now, frame));
+    drop(since);
+    let c: [u64; 4] = std::array::from_fn(|i| PROMOTED_RECHECK[i].swap(0, Ordering::Relaxed));
+    let frames = frame.saturating_sub(then_frame).max(1);
+    tracing::info!(
+        "promoted records: secs={secs:.1} frames={frames} checked={} ({:.0}/frame) rewritten_since_bind={} \
+         constant_view_changed={} ({:.2}/frame) unreadable={} stage_cache={}",
+        c[0],
+        c[0] as f64 / frames as f64,
+        c[1],
+        c[2],
+        c[2] as f64 / frames as f64,
+        c[3],
+        u8::from(promoted_stage_cache_enabled()),
+    );
+}
+
 fn promoted_stage_cache_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| opt_flag("LARP_PROMOTED_STAGE_CACHE"))
@@ -7978,7 +8059,11 @@ impl State {
             return Ok(crate::shadow::zeros().unwrap_or(0));
         };
         let handle = table.wrapping_add(u64::from(entry) * 32);
-        let (address, size) = match crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) {
+        let words = crate::descriptor::record_words(handle);
+        if crate::perf_flags::promoted_recheck() {
+            promoted_recheck(list, handle, words);
+        }
+        let (address, size) = match crate::descriptor::record_from_words(words) {
             Some(crate::descriptor::DecodedRecord::Constant(address, size)) => (address, size),
             Some(crate::descriptor::DecodedRecord::Staged(r)) => match crate::descriptor::view_of_record(&r) {
                 Some(View::Constant(address, size)) => (address, size),
@@ -8123,7 +8208,11 @@ impl State {
             return Ok(zeros());
         };
         let handle = table.wrapping_add(u64::from(entry) * 32);
-        let Some(decoded) = crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) else {
+        let words = crate::descriptor::record_words(handle);
+        if crate::perf_flags::promoted_recheck() {
+            promoted_recheck(list, handle, words);
+        }
+        let Some(decoded) = crate::descriptor::record_from_words(words) else {
             return Ok(zeros());
         };
         let r = match decoded {

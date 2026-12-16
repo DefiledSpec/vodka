@@ -5878,6 +5878,8 @@ const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
 const WHY_RUN: usize = 7;
 const WHY_MOST: usize = 8;
+/// `VODKA_SERIAL_FRAMES` ([`settle_serial`]).
+const WHY_SERIAL: usize = 9;
 const WHY_FENCE: usize = 10;
 
 /// Since the last frame-rate line: submissions sent without a wait;
@@ -7026,6 +7028,14 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// [`settle_now`] for `VODKA_SERIAL_FRAMES` (`crate::perf_flags::serial_frames`):
+/// after a present or a title submission, everything sent to the card so
+/// far has run before the title goes on. What a queue holds is not on the
+/// card and is not waited for. Not from inside a submission.
+pub(crate) fn settle_serial() {
+    settle_now(WHY_SERIAL);
+}
+
 /// Since the last frame-rate line, with [`late`]: the most host lists
 /// waiting in [`Line::landed`] at once, and the longest time in
 /// microseconds from a flight's landing to the reset of its lists.
@@ -7369,7 +7379,7 @@ fn late_line(frames: f64) {
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
          another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
-         a blocking fence wait {:.1}; \
+         a blocking fence wait {:.1}, VODKA_SERIAL_FRAMES {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
         s[0],
         s[1],
@@ -7384,6 +7394,7 @@ fn late_line(frames: f64) {
         s[WHY_RUN],
         s[WHY_MOST],
         s[WHY_FENCE],
+        s[WHY_SERIAL],
         s[13],
         s[14],
     );
@@ -16025,6 +16036,8 @@ impl Meter {
             crate::reflex::line();
             crate::draw::heap_pass_line();
             crate::rt::build_line();
+            crate::queue::present_line();
+            crate::draw::promoted_recheck_line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]

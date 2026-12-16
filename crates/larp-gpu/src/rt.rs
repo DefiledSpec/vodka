@@ -2405,6 +2405,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     };
     list.note_rt_read();
+    // `VODKA_RT_FULL_BARRIERS`: every build and copy before is done before the trace.
+    if crate::perf_flags::rt_full_barriers() {
+        full_barrier(list);
+    }
     let pool = ready.copies.gpu;
     if let Some(title) = title {
         let held = readers(title);
@@ -3210,6 +3214,10 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         return false;
     }
     list.note_rt_read();
+    // `VODKA_RT_FULL_BARRIERS`: every build and copy before is done before the trace.
+    if crate::perf_flags::rt_full_barriers() {
+        full_barrier(list);
+    }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // One lock for the slots: what each shows, and the epoch it was read at.
     let (mut slots, mut epoch) = slots_snapshot();
@@ -3867,6 +3875,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // live while the list holds them.
         l.flush_pending_barriers();
         l.note_rt_write();
+        // `VODKA_RT_FULL_BARRIERS`: everything before is done before the copy.
+        let full = crate::perf_flags::rt_full_barriers();
+        if full {
+            full_barrier(l);
+        }
         unsafe {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
@@ -3895,6 +3908,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             } else {
                 l4.ResourceBarrier(&[pool_uav_barrier(&resource)]);
             }
+        }
+        if full {
+            full_barrier(l);
         }
         recording.attach(l);
         if let Some(n) = compact {
@@ -5087,6 +5103,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if jobs.is_empty() {
         return false;
     }
+    // `VODKA_RT_FULL_BARRIERS`: everything before is done before any pass or build here.
+    // (The title's queued barriers were flushed by `crate::list::with_recording`.)
+    let full = crate::perf_flags::rt_full_barriers();
+    if full {
+        full_barrier(l);
+    }
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs
@@ -5536,6 +5558,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 );
             }
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+            if full {
+                full_barrier(l);
+            }
             match synchronize {
                 InstanceWait::None => {}
                 // The title may have produced the input descriptors by compute.
@@ -5564,7 +5589,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // If a preparation pass started this batch, it already ordered prior
     // title work. The output transitions above order the decoded build inputs.
     let mut before = Vec::new();
-    if !passes {
+    if !passes || full {
         // Unknown title inputs, prior traversals, scratch and position-pool reads.
         before.push(uav_barrier());
     }
@@ -5588,6 +5613,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: an open list, after the position copies and before any build.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
+    if full {
+        // After the position copies and the title's barriers flushed above.
+        full_barrier(l);
+    }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
@@ -5598,11 +5627,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // known here, so an inter-build barrier then stays global).
         let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
+        let mut first_build = true;
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
+            // `VODKA_RT_FULL_BARRIERS`: no two builds overlap.
+            if full && !std::mem::replace(&mut first_build, false) {
+                full_barrier(l);
+            }
             if batch.as_mut().is_some_and(|batch| {
                 batch.push(
                     jobs[*k].top,
@@ -5627,6 +5661,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
         l4.ResourceBarrier(&after);
+        if full {
+            full_barrier(l);
+        }
     }
     recording.attach(l);
     give_sizes(l, post.as_ref(), &jobs, &descs);
@@ -6154,6 +6191,16 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
         let n = self::with(&ENDED, |e| unnamed.iter().filter(|a| e.contains_key(a)).count());
         C[C_NAMED_ENDED].fetch_add(n as u64, Ordering::Relaxed);
     }
+}
+
+/// `VODKA_RT_FULL_BARRIERS` (`crate::perf_flags::rt_full_barriers`): a global UAV
+/// barrier and a full enhanced global one ([`crate::barriers::full`]) on the open list `l`.
+fn full_barrier(l: &HostList) {
+    // The title's queued barriers first, in their order.
+    l.flush_pending_barriers();
+    // SAFETY: an open list; a global UAV barrier names no resource.
+    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    crate::barriers::full(l);
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {

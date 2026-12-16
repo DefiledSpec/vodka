@@ -75,8 +75,147 @@ pub(crate) fn upload_heap_retain() -> bool {
 /// keeps them out of the pipeline warm manifest's identity
 /// (`crate::pipeline::manifest`): none changes a pipeline.
 #[cfg(test)]
-pub(crate) const VODKA_SWITCHES: &[&str] =
-    &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW, SINGLES_AT_ONCE, PRIORITY_CACHE, HEAP_PASS_NOWAIT, LPT_FIXED_PRIORITY, NO_CONST_POOL, RT_REFIT];
+pub(crate) const VODKA_SWITCHES: &[&str] = &[
+    PARK_CLOSE,
+    FOLD_BARRIERS,
+    COPY_GATE,
+    FILL_NOW,
+    SINGLES_AT_ONCE,
+    PRIORITY_CACHE,
+    HEAP_PASS_NOWAIT,
+    LPT_FIXED_PRIORITY,
+    NO_CONST_POOL,
+    RT_REFIT,
+    SERIAL_FRAMES,
+    PRESENT_GATE_WAIT,
+    RT_FULL_BARRIERS,
+    PROMOTED_RECHECK,
+];
+
+const PROMOTED_RECHECK: &str = "VODKA_PROMOTED_RECHECK";
+
+/// `VODKA_PROMOTED_RECHECK=1`, a measurement for flicker (default off;
+/// nothing drawn changes): a promoted root view (`LARP_PROMOTE_BINDINGS`,
+/// since 0.7.2) is the address its view record names when the bind is
+/// translated, where a table's view is read by the card when it runs. Each
+/// promoted constant or buffer bind reads its record again at its list's
+/// submission (`crate::draw::promoted_recheck`, through the kernel-safe
+/// title read), and a `promoted records:` line says how many the title had
+/// written again since the bind and how many of those now name other
+/// constants. Binds a `LARP_PROMOTED_STAGE_CACHE` hit makes are not read
+/// at all, so run it with `LARP_PROMOTED_STAGE_CACHE=0` to see every one.
+/// Costs a small allocation and a 32-byte read per promoted bind. Read once.
+#[inline]
+pub(crate) fn promoted_recheck() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(PROMOTED_RECHECK).ok().as_deref());
+        tracing::info!(on, "perf: promoted binds' view records read again at submission ({PROMOTED_RECHECK})");
+        on
+    })
+}
+
+const SERIAL_FRAMES: &str = "VODKA_SERIAL_FRAMES";
+
+/// [`serial_frames`]: after each present the title goes on only once the
+/// card has run everything sent to it.
+pub(crate) const SERIAL_PRESENT: u8 = 1;
+/// [`serial_frames`]: as [`SERIAL_PRESENT`], and after each of the title's
+/// `ExecuteCommandLists` too.
+pub(crate) const SERIAL_SUBMIT: u8 = 2;
+
+/// `VODKA_SERIAL_FRAMES`, a test of flicker (default off): frames do not
+/// overlap on the card. `1`/`on`/`true`/`yes`: after each present, the
+/// presenting title thread waits until every submission sent to the card so
+/// far has run (`crate::host::settle_serial`) before it goes on, so the
+/// title cannot write the next frame's bytes while the card still runs this
+/// one. `submit` (or `all`, `2`): the same after every title submission as
+/// well. What a queue holds at a fence or memory-value wait is not waited
+/// for (it is not on the card), so this cannot wait for the title itself.
+/// Costs the overlap of CPU and card: expect much lower frame rates,
+/// lowest with `submit`. Read once.
+#[inline]
+pub(crate) fn serial_frames() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var(SERIAL_FRAMES).ok();
+        let mode = serial_frames_of(value.as_deref());
+        tracing::info!(
+            mode,
+            value = value.as_deref().unwrap_or(""),
+            "perf: frames serialised on the card, 0 off, 1 at each present, 2 at each submission too ({SERIAL_FRAMES})"
+        );
+        mode
+    })
+}
+
+fn serial_frames_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some(v) if v == "2" || v.eq_ignore_ascii_case("submit") || v.eq_ignore_ascii_case("all") => SERIAL_SUBMIT,
+        v if opt_in(v) => SERIAL_PRESENT,
+        _ => 0,
+    }
+}
+
+const PRESENT_GATE_WAIT: &str = "VODKA_PRESENT_GATE_WAIT";
+
+/// [`present_gate_wait`] for `1`/`on`/`true`/`yes`, in milliseconds.
+const PRESENT_GATE_WAIT_MS: u64 = 25;
+/// The longest [`present_gate_wait`] taken, in milliseconds.
+const PRESENT_GATE_WAIT_MOST_MS: u64 = 1000;
+
+/// `VODKA_PRESENT_GATE_WAIT`, a test of flicker (default off): at the
+/// title's present, before what the queues still hold is run with its waits
+/// passed unmet (`crate::queue::present`: the title's CPU gate word, stored
+/// by a job nothing on its CPU waits for, and fence waits), the queues are
+/// looked at again until they hold nothing or this long has passed; then
+/// the present goes on as before. `1`/`on`/`true`/`yes`: 25 ms; a number
+/// of milliseconds from 2 to 1000: that long. On the console the present
+/// waits behind those waits on the card; here the lists behind an unmet
+/// gate read title memory as it is at the present. Costs at most that long
+/// a frame, only while something is held. Read once.
+#[inline]
+pub(crate) fn present_gate_wait() -> Option<std::time::Duration> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    MS.get_or_init(|| {
+        let value = std::env::var(PRESENT_GATE_WAIT).ok();
+        let ms = present_gate_wait_of(value.as_deref());
+        tracing::info!(
+            ms = ms.unwrap_or(0),
+            value = value.as_deref().unwrap_or(""),
+            "perf: the present waits for what the queues hold, ms, 0 off ({PRESENT_GATE_WAIT})"
+        );
+        ms
+    })
+    .map(std::time::Duration::from_millis)
+}
+
+fn present_gate_wait_of(value: Option<&str>) -> Option<u64> {
+    let v = value?.trim();
+    if opt_in(Some(v)) {
+        return Some(PRESENT_GATE_WAIT_MS);
+    }
+    v.parse::<u64>().ok().filter(|ms| (2..=PRESENT_GATE_WAIT_MOST_MS).contains(ms))
+}
+
+const RT_FULL_BARRIERS: &str = "VODKA_RT_FULL_BARRIERS";
+
+/// `VODKA_RT_FULL_BARRIERS=1`, a test of flicker (default off): a full
+/// barrier (a global UAV barrier and an enhanced `SYNC_ALL`/`ACCESS_COMMON`
+/// global one) before and after every batch of ray-tracing structure builds
+/// and every structure copy, between every two builds, before every instance
+/// pass, and at every bind of a program that traces a structure
+/// (`crate::rt`). Off: the scoped barriers as before. Costs card time where
+/// the structures are built and traced. Read once.
+#[inline]
+pub(crate) fn rt_full_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(RT_FULL_BARRIERS).ok().as_deref());
+        tracing::info!(on, "perf: full barriers around ray-tracing builds and before traces ({RT_FULL_BARRIERS})");
+        on
+    })
+}
 
 const RT_REFIT: &str = "VODKA_RT_REFIT";
 
@@ -333,6 +472,36 @@ mod tests {
         for v in ["1", " 1\r\n", "on", "ON", "true", "Yes"] {
             assert!(opt_in(Some(v)), "{v:?} should turn it on");
         }
+    }
+
+    #[test]
+    fn serial_frames_take_a_word_or_stay_off() {
+        use super::{SERIAL_PRESENT, SERIAL_SUBMIT, serial_frames_of as of};
+        assert_eq!(of(None), 0);
+        for v in ["", "0", "off", "no", "3", "present"] {
+            assert_eq!(of(Some(v)), 0, "{v:?}");
+        }
+        for v in ["1", " on\r\n", "TRUE", "yes"] {
+            assert_eq!(of(Some(v)), SERIAL_PRESENT, "{v:?}");
+        }
+        for v in ["2", "submit", " SUBMIT ", "all"] {
+            assert_eq!(of(Some(v)), SERIAL_SUBMIT, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn present_gate_wait_takes_on_or_milliseconds_in_range() {
+        use super::present_gate_wait_of as of;
+        assert_eq!(of(None), None);
+        for v in ["", "0", "off", "no", "1001", "-5", "lots"] {
+            assert_eq!(of(Some(v)), None, "{v:?}");
+        }
+        for v in ["1", "on", "Yes", " true "] {
+            assert_eq!(of(Some(v)), Some(25), "{v:?}");
+        }
+        assert_eq!(of(Some("2")), Some(2));
+        assert_eq!(of(Some(" 50\r\n")), Some(50));
+        assert_eq!(of(Some("1000")), Some(1000));
     }
 
     #[test]
