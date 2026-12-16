@@ -97,7 +97,59 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     AHEAD_SPLIT,
     EARLY_PRELUDE,
     EARLY_MIPS,
+    DIAG_MESH,
 ];
+
+const DIAG_MESH: &str = "VODKA_DIAG_MESH";
+
+/// [`diag_mesh`]: mesh draws run with empty scissor rectangles.
+pub(crate) const DIAG_MESH_SCISSOR: u8 = 1;
+/// [`diag_mesh`]: mesh draws are not sent to the card.
+pub(crate) const DIAG_MESH_SKIP: u8 = 2;
+
+/// `VODKA_DIAG_MESH`, a measurement of where the card's time goes that
+/// CHANGES WHAT IS DRAWN (default off; for a short A/B with
+/// `VODKA_GPU_PROFILE=1` only, never to play with). Nearly every title draw
+/// is a mesh dispatch (`crate::draw::State::dispatch_mesh`), so:
+/// - `scissor` (or `1`/`on`/`true`/`yes`): each mesh dispatch runs with
+///   empty scissor rectangles, the title's put back right after it. The
+///   mesh programs run in full and every primitive they make is discarded
+///   before rasterisation: no pixel program, no depth or colour writes.
+/// - `skip` (or `2`): mesh dispatches are not sent at all.
+///
+/// With A the card's busy time as it is, B with `scissor` and C with
+/// `skip`: A - B is rasterisation and pixel work of the mesh draws, B - C
+/// the mesh programs themselves (the geometry stage), C everything else
+/// (compute, ray tracing, copies, the few vertex draws). The scene goes
+/// black or wrong, and what the title derives from its own depth (occlusion
+/// queries, depth pyramids) may change how much it draws: read the draw
+/// counts alongside. Read once.
+#[inline]
+pub(crate) fn diag_mesh() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var(DIAG_MESH).ok();
+        let mode = diag_mesh_of(value.as_deref());
+        tracing::info!(
+            mode,
+            value = value.as_deref().unwrap_or(""),
+            "perf: mesh draws for a GPU time measurement, 0 as drawn, 1 empty scissor, 2 not sent ({DIAG_MESH})"
+        );
+        if mode != 0 {
+            tracing::warn!("{DIAG_MESH} is on: mesh draws are not drawn as the title asks (a measurement only)");
+        }
+        mode
+    })
+}
+
+fn diag_mesh_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some(v) if v == "2" || v.eq_ignore_ascii_case("skip") => DIAG_MESH_SKIP,
+        Some(v) if v.eq_ignore_ascii_case("scissor") => DIAG_MESH_SCISSOR,
+        v if opt_in(v) => DIAG_MESH_SCISSOR,
+        _ => 0,
+    }
+}
 
 const COPY_RUNS: &str = "VODKA_COPY_RUNS";
 
@@ -634,6 +686,22 @@ mod tests {
         }
         for v in ["2", "submit", " SUBMIT ", "all"] {
             assert_eq!(of(Some(v)), SERIAL_SUBMIT, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn diag_mesh_takes_a_word_or_stays_off() {
+        use super::{DIAG_MESH_SCISSOR, DIAG_MESH_SKIP, diag_mesh_of as of};
+        assert_eq!(of(None), 0);
+        for v in ["", "0", "off", "no", "3", "cull"] {
+            assert_eq!(of(Some(v)), 0, "{v:?}");
+        }
+        for v in ["1", " on
+", "TRUE", "yes", "scissor", " Scissor "] {
+            assert_eq!(of(Some(v)), DIAG_MESH_SCISSOR, "{v:?}");
+        }
+        for v in ["2", "skip", " SKIP "] {
+            assert_eq!(of(Some(v)), DIAG_MESH_SKIP, "{v:?}");
         }
     }
 

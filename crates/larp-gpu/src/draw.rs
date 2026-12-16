@@ -7869,8 +7869,25 @@ impl State {
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             list.note_gpu_work();
             list.bump_indirect_epoch();
-            // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            // `VODKA_DIAG_MESH` (a measurement, default off): the dispatch
+            // with empty scissor rectangles (the mesh program runs, nothing is
+            // rasterised), or not sent at all.
+            let diag = crate::perf_flags::diag_mesh();
+            if diag != crate::perf_flags::DIAG_MESH_SKIP {
+                let empty = diag == crate::perf_flags::DIAG_MESH_SCISSOR && !self.scissors.is_empty();
+                if empty {
+                    const NONE: RECT = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    // D3D12 has at most 16 scissor rectangles.
+                    let none = [NONE; 16];
+                    crate::draw::scissors(list, &none[..self.scissors.len().min(none.len())]);
+                }
+                // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
+                unsafe { list.list7.DispatchMesh(x, 1, 1) };
+                if empty {
+                    // The title's own again, as `prepare_for` left them.
+                    crate::draw::scissors(list, &self.scissors);
+                }
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
