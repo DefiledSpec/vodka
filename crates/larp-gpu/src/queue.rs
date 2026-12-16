@@ -520,7 +520,13 @@ fn drain_held(all: bool) {
                     Some(_) => None,
                 };
                 match held.pop_front().expect("the queue holds the entry just checked") {
-                    Held::Wait(..) => {}
+                    Held::Wait(fence, value) => {
+                        // Passed at a present without being reached: what
+                        // runs behind it is not ordered behind the signal.
+                        if all && crate::fence::value(fence.as_this()) < value {
+                            AT_PRESENT[P_FENCE_UNMET].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
@@ -534,6 +540,7 @@ fn drain_held(all: bool) {
                         // Passed at a present without being met: what the
                         // queue stood at.
                         if all && met.is_none() {
+                            AT_PRESENT[P_VALUE_UNMET].fetch_add(1, Ordering::Relaxed);
                             static SEEN: AtomicU64 = AtomicU64::new(0);
                             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
                                 tracing::warn!(
@@ -597,6 +604,7 @@ fn drain_held(all: bool) {
                             }
                         }
                         if all {
+                            AT_PRESENT[P_RUNS_FORCED].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
                             crate::copystat::add(crate::copystat::C::Forced, 1);
                             static ONCE: AtomicBool = AtomicBool::new(false);
@@ -628,6 +636,101 @@ fn drain_held(all: bool) {
         }
     }
     stands_at_value(at_value);
+}
+
+/// [`AT_PRESENT`]'s places: presents at which a queue still held something
+/// (after any `VODKA_PRESENT_GATE_WAIT` wait); memory-value waits, fence
+/// waits passed there unmet, and held submissions run there; then, with
+/// `VODKA_PRESENT_GATE_WAIT`, presents that waited, of them those after
+/// which the queues held nothing and those whose time ran out, and the
+/// microseconds waited; with `VODKA_SERIAL_FRAMES`, the microseconds the
+/// presents waited for the card.
+const P_HELD: usize = 0;
+const P_VALUE_UNMET: usize = 1;
+const P_FENCE_UNMET: usize = 2;
+const P_RUNS_FORCED: usize = 3;
+const P_WAITED: usize = 4;
+const P_CLEARED: usize = 5;
+const P_TIMED_OUT: usize = 6;
+const P_WAIT_US: usize = 7;
+const P_SERIAL_US: usize = 8;
+/// Since the last `queues at presents:` line ([`present_line`]).
+static AT_PRESENT: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// The time between two looks of [`wait_for_held`].
+const HELD_LOOK: std::time::Duration = std::time::Duration::from_micros(250);
+
+/// `VODKA_PRESENT_GATE_WAIT`: at the present, before what the queues hold
+/// is run with its waits passed unmet, the queues are looked at again (as
+/// a submission or a landing would) until they hold nothing or `limit` has
+/// passed. A value the title's CPU stores (its gate) and a fence a flight
+/// sets are met meanwhile; a wait the title meets only after the present is
+/// not, and costs `limit`. Holds no lock between looks.
+fn wait_for_held(limit: std::time::Duration) {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let began = std::time::Instant::now();
+    AT_PRESENT[P_WAITED].fetch_add(1, Ordering::Relaxed);
+    loop {
+        release_held(false, Releaser::Present);
+        if WAITING_LEN.load(Ordering::Acquire) == 0 {
+            AT_PRESENT[P_CLEARED].fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        if began.elapsed() >= limit {
+            AT_PRESENT[P_TIMED_OUT].fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        std::thread::sleep(HELD_LOOK);
+    }
+    AT_PRESENT[P_WAIT_US].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// The `queues at presents:` line, about every ten seconds (always on; said
+/// only when a present found something held or a switch above is on): per
+/// frame, how often the present ran what queues still held and what it
+/// passed unmet to do so ([`AT_PRESENT`]).
+pub(crate) fn present_line() {
+    static SINCE: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
+    let mut since = lock(&SINCE);
+    let now = std::time::Instant::now();
+    let frame = presented();
+    let Some((then, then_frame)) = *since else {
+        *since = Some((now, frame));
+        AT_PRESENT.iter().for_each(|c| c.store(0, Ordering::Relaxed));
+        return;
+    };
+    let secs = now.duration_since(then).as_secs_f64();
+    if secs < 9.5 {
+        return;
+    }
+    *since = Some((now, frame));
+    drop(since);
+    let c: [u64; 9] = std::array::from_fn(|i| AT_PRESENT[i].swap(0, Ordering::Relaxed));
+    let gate = crate::perf_flags::present_gate_wait();
+    let serial = crate::perf_flags::serial_frames();
+    if c.iter().all(|&v| v == 0) && gate.is_none() && serial == 0 {
+        return;
+    }
+    let frames = frame.saturating_sub(then_frame).max(1);
+    let per = |i: usize| c[i] as f64 / frames as f64;
+    tracing::info!(
+        "queues at presents: secs={secs:.1} frames={frames} presents_holding={} ({:.2}/frame) value_waits_passed_unmet={} \
+         fence_waits_passed_unmet={} held_runs_forced={} | gate_wait_ms={} waited={} cleared={} timed_out={} \
+         wait_ms_per_frame={:.2} | serial_frames={serial} serial_ms_per_frame={:.2}",
+        c[P_HELD],
+        per(P_HELD),
+        c[P_VALUE_UNMET],
+        c[P_FENCE_UNMET],
+        c[P_RUNS_FORCED],
+        gate.map_or(0, |d| d.as_millis()),
+        c[P_WAITED],
+        c[P_CLEARED],
+        c[P_TIMED_OUT],
+        per(P_WAIT_US) / 1000.0,
+        per(P_SERIAL_US) / 1000.0,
+    );
 }
 
 /// What each waiting queue holds, for the stall report (`crate::stall`):
@@ -816,6 +919,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         );
         if !this.is_null() {
             submit_cut(this, lists);
+            // `VODKA_SERIAL_FRAMES=submit`: the title goes on once the card
+            // has run what was sent (what the queue holds is not on it).
+            if crate::perf_flags::serial_frames() >= crate::perf_flags::SERIAL_SUBMIT {
+                crate::submitahead::drain(crate::submitahead::Drain::Other);
+                crate::host::settle_serial();
+            }
             return;
         }
         crate::submitahead::drain(crate::submitahead::Drain::Other);
@@ -1140,6 +1249,15 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
+    //
+    // `VODKA_PRESENT_GATE_WAIT` (a flicker test, off by default): first the
+    // queues are looked at again until they hold nothing or its time is up.
+    if let Some(limit) = crate::perf_flags::present_gate_wait() {
+        wait_for_held(limit);
+    }
+    if WAITING_LEN.load(Ordering::Acquire) != 0 {
+        AT_PRESENT[P_HELD].fetch_add(1, Ordering::Relaxed);
+    }
     release_held(true, Releaser::Present);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
@@ -1214,6 +1332,13 @@ extern "system" fn present(
             #[cfg(not(feature = "diagnostics"))]
             let _ = shown;
         }
+    }
+    // `VODKA_SERIAL_FRAMES` (a flicker test, off by default): the title's
+    // next frame begins once the card has run everything sent so far.
+    if crate::perf_flags::serial_frames() >= crate::perf_flags::SERIAL_PRESENT {
+        let began = std::time::Instant::now();
+        crate::host::settle_serial();
+        AT_PRESENT[P_SERIAL_US].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]

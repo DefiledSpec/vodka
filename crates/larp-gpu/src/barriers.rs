@@ -1687,6 +1687,20 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record_on(list, &[global], &[]);
 }
 
+/// Records a full barrier of the layer's own into `list`: [`FULL`]
+/// (everything before against everything after), sanitized for a compute
+/// list. Only for the diagnostics switches that ask for one
+/// (`VODKA_RT_FULL_BARRIERS`); the list must be open.
+pub(crate) fn full(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("wait (ours, a diagnostics switch's full barrier): global {}", FULL.text()));
+    list.note_gpu_barrier_work();
+    list.bump_indirect_epoch();
+    let global = if list.compute { sanitize_compute_global(&FULL) } else { FULL };
+    totals::add([(totals::HOST_WAITS, 1)]);
+    record(&list.list7, &[global], &[]);
+}
+
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
 fn compute_sync(sync: u32) -> u32 {
