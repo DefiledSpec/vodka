@@ -11814,6 +11814,9 @@ impl Host {
                 if (mips || crate::perf_flags::early_prelude()) && !prelude.is_empty() {
                     EARLY_SENDS[0].fetch_add(1, Ordering::Relaxed);
                     EARLY_SENDS[1].fetch_add(prelude.lists.len() as u64, Ordering::Relaxed);
+                    // Behind the copy queue's copies so far, as at the
+                    // submission's own send: the held lists may read them.
+                    self.behind_copies(crate::queues::GRAPHICS);
                     self.flush_prelude_sends(prelude);
                 }
             }

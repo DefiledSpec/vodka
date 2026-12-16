@@ -748,11 +748,26 @@ pub(crate) fn execute_detached(
             }
         });
         let count: usize = plan.hosts[bounds[g]..bounds[g + 1]].iter().sum();
-        let group: Vec<crate::list::Detached> = rest.by_ref().take(count).collect();
+        let mut group: Vec<crate::list::Detached> = rest.by_ref().take(count).collect();
+        if g + 1 == groups {
+            // Lists the groups' counts did not cover go with the last
+            // group rather than being dropped.
+            let before = group.len();
+            group.extend(rest.by_ref());
+            if group.len() > before {
+                tracing::warn!(left = group.len() - before, "sendprep: lists left after the groups, sent with the last group");
+            }
+        }
         let order: Vec<usize> = (0..group.len()).collect();
         submitted = host.execute_late_group(group, order, queue, [0; 2], submitted);
     }
-    debug_assert!(rest.next().is_none());
+    let left: Vec<crate::list::Detached> = rest.collect();
+    if !left.is_empty() {
+        // No groups at all: the lists go as one.
+        tracing::warn!(left = left.len(), "sendprep: lists with no group, sent as one");
+        let order: Vec<usize> = (0..left.len()).collect();
+        submitted = host.execute_late_group(left, order, queue, [0; 2], submitted);
+    }
     drop(submitted);
     let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
     add(GROUPS, sends.len() as u64);
