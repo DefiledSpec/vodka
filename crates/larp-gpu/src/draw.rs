@@ -3431,7 +3431,8 @@ const HP_PRE_MAX: usize = 12;
 const HP_PRE_LOOKED: usize = 13;
 const HP_PRE_BUSY: usize = 14;
 /// `VODKA_HEAP_PASS_LEAN`: the pass list's holds made after the lock
-/// (microseconds), and the passes whose thread was raised while it held it.
+/// (microseconds), and the passes and pre-passes whose thread was raised
+/// while it held it.
 const HP_HOLD_US: usize = 15;
 const HP_BOOSTS: usize = 16;
 
@@ -3509,6 +3510,7 @@ static HEAP_PASS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// ever tries the pass lock: one that finds a pass running does nothing.
 mod prepass {
     use super::{HEAP_PASS_LOCK, HEAP_PASS_TIMES, HEAP_PICKS, HP_PRE, HP_PRE_BUSY, HP_PRE_LOOKED, HP_PRE_MAX, HP_PRE_US};
+    // (`super::PassBoost` too, by path.)
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex, Weak};
 
@@ -3574,6 +3576,10 @@ mod prepass {
                 return;
             }
         };
+        // `VODKA_HEAP_PASS_LEAN`: raised above the translators (now at its
+        // own above-normal with `LARP_THIN_PRIORITY`) while it holds the
+        // lock, as the frame pass is; put back before the lock goes.
+        let _boost = if crate::perf_flags::heap_pass_lean() { super::PassBoost::raise() } else { super::PassBoost(None) };
         let started = std::time::Instant::now();
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         // The title heap is alive while its host heap's picks are kept: its
