@@ -99,6 +99,7 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     EARLY_MIPS,
     PRESENT_AHEAD,
     BARRIER_CENSUS,
+    HEAP_PREPASS,
 ];
 
 const COPY_RUNS: &str = "VODKA_COPY_RUNS";
@@ -481,6 +482,45 @@ pub(crate) fn barrier_census() -> bool {
     })
 }
 
+const HEAP_PREPASS: &str = "VODKA_HEAP_PREPASS";
+
+/// The pre-pass's period when `VODKA_HEAP_PREPASS` is on but names none.
+const HEAP_PREPASS_DEFAULT_MS: u32 = 4;
+
+/// `VODKA_HEAP_PREPASS=1` or `=<ms>` (default off): a thread of its own
+/// (`larp-heap-prepass`) looks every `<ms>` milliseconds (`1..=50`; `1`/`on`
+/// take 4) at the view heap's buffer-view slots something named since the
+/// last look, as the once-a-frame heap buffer-view pass does
+/// (`crate::draw`'s `prepass`), so that pass, on a translating thread with
+/// the lists that meet it waiting, has fewer to look at. The pass still
+/// queues every copy's refresh on its list and publishes the frame as
+/// before. A look tries the pass's lock and does nothing if a pass runs.
+/// Off: the frame pass alone, as before. Read once.
+#[inline]
+pub(crate) fn heap_prepass_ms() -> Option<u32> {
+    static MS: OnceLock<Option<u32>> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let value = std::env::var(HEAP_PREPASS).ok();
+        let ms = heap_prepass_of(value.as_deref());
+        tracing::info!(
+            on = ms.is_some(),
+            period_ms = ms.unwrap_or(0),
+            value = value.as_deref().unwrap_or(""),
+            "perf: heap buffer-view pre-pass between frame passes ({HEAP_PREPASS})"
+        );
+        ms
+    })
+}
+
+/// [`heap_prepass_ms`] of a value: `1`/`on`/`true`/`yes` the default
+/// period, `2..=50` that many milliseconds, anything else off.
+fn heap_prepass_of(value: Option<&str>) -> Option<u32> {
+    if opt_in(value) {
+        return Some(HEAP_PREPASS_DEFAULT_MS);
+    }
+    value.map(str::trim).and_then(|v| v.parse::<u32>().ok()).filter(|ms| (2..=50).contains(ms))
+}
+
 const PARK_CLOSE: &str = "VODKA_PARK_CLOSE";
 const FOLD_BARRIERS: &str = "VODKA_FOLD_BARRIERS";
 const COPY_GATE: &str = "VODKA_COPY_GATE";
@@ -666,6 +706,17 @@ mod tests {
         }
         for v in ["1", " 1\r\n", "on", "ON", "true", "Yes"] {
             assert!(opt_in(Some(v)), "{v:?} should turn it on");
+        }
+    }
+
+    #[test]
+    fn heap_prepass_takes_a_period_or_stays_off() {
+        use super::heap_prepass_of;
+        for v in [None, Some(""), Some("0"), Some("off"), Some("51"), Some("-4"), Some("4ms")] {
+            assert_eq!(heap_prepass_of(v), None, "{v:?} should leave it off");
+        }
+        for (v, ms) in [("1", 4), ("on", 4), (" yes ", 4), ("2", 2), ("8", 8), ("50", 50)] {
+            assert_eq!(heap_prepass_of(Some(v)), Some(ms), "{v:?}");
         }
     }
 

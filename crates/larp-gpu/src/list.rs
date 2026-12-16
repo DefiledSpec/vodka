@@ -3202,6 +3202,12 @@ pub(crate) fn thin_frame(now: std::time::Instant) {
     thin::frame(now);
 }
 
+/// The title's submissions' waits for their lists' translation since the
+/// last call ([`thin::submitted`]): calls, their microseconds, the longest.
+pub(crate) fn thin_wait_times() -> [u64; 3] {
+    thin::take_wait_times()
+}
+
 /// The lists to run for a submission of the title's `lists`: with calls
 /// written down, the lists of ours they were translated into (waited for).
 pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
