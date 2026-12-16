@@ -105,22 +105,50 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
 
 const HEAP_PASS_LEAN: &str = "VODKA_HEAP_PASS_LEAN";
 
-/// `VODKA_HEAP_PASS_LEAN=1` (default off): the once-a-frame heap
+/// `VODKA_HEAP_PASS_LEAN=1` or `=holds` (default off): the once-a-frame heap
 /// buffer-view pass (`crate::draw`'s `heap_buffers`) holds its lock for
 /// less, and is not left off the CPU holding it. Its list's holds of the
 /// copies that are only held (some 4,000 `Arc` clones and map inserts) are
 /// made after the lock, not under it; the refreshes it queues and the frame
 /// stamp stay under it, in the same order. The pass's thread runs at
 /// `THREAD_PRIORITY_HIGHEST` while it holds the lock and is put back after
-/// (`PassBoost`). Off: as before. Read once.
+/// (`PassBoost`), as is the pre-pass's (`VODKA_HEAP_PREPASS`); `=holds`
+/// moves the holds only and changes no priority ([`heap_pass_boost`]).
+/// Off: as before. Read once.
 #[inline]
 pub(crate) fn heap_pass_lean() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = opt_in(std::env::var(HEAP_PASS_LEAN).ok().as_deref());
-        tracing::info!(on, "perf: heap buffer-view pass: holds after its lock, its thread raised while it holds it ({HEAP_PASS_LEAN})");
-        on
+    heap_pass_lean_mode().0
+}
+
+/// [`heap_pass_lean`] with the lock holder raised (`=1`, not `=holds`).
+#[inline]
+pub(crate) fn heap_pass_boost() -> bool {
+    heap_pass_lean_mode().1
+}
+
+fn heap_pass_lean_mode() -> (bool, bool) {
+    static MODE: OnceLock<(bool, bool)> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var(HEAP_PASS_LEAN).ok();
+        let mode = heap_pass_lean_of(value.as_deref());
+        tracing::info!(
+            on = mode.0,
+            boost = mode.1,
+            value = value.as_deref().unwrap_or(""),
+            "perf: heap buffer-view pass: holds after its lock; with boost, its thread raised while it holds it ({HEAP_PASS_LEAN})"
+        );
+        mode
     })
+}
+
+/// [`heap_pass_lean_mode`] of a value: `1`/`on`/`true`/`yes` both,
+/// `holds` the holds only, anything else neither.
+fn heap_pass_lean_of(value: Option<&str>) -> (bool, bool) {
+    if opt_in(value) {
+        return (true, true);
+    }
+    let holds = value.map(str::trim).is_some_and(|v| v.eq_ignore_ascii_case("holds"));
+    (holds, false)
 }
 
 const SUBMIT_STATS: &str = "VODKA_SUBMIT_STATS";
@@ -727,6 +755,16 @@ mod tests {
         for v in ["1", " 1\r\n", "on", "ON", "true", "Yes"] {
             assert!(opt_in(Some(v)), "{v:?} should turn it on");
         }
+    }
+
+    #[test]
+    fn heap_pass_lean_takes_holds_or_both() {
+        use super::heap_pass_lean_of;
+        assert_eq!(heap_pass_lean_of(None), (false, false));
+        assert_eq!(heap_pass_lean_of(Some("0")), (false, false));
+        assert_eq!(heap_pass_lean_of(Some("1")), (true, true));
+        assert_eq!(heap_pass_lean_of(Some(" holds ")), (true, false));
+        assert_eq!(heap_pass_lean_of(Some("HOLDS")), (true, false));
     }
 
     #[test]

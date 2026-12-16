@@ -3579,7 +3579,7 @@ mod prepass {
         // `VODKA_HEAP_PASS_LEAN`: raised above the translators (now at its
         // own above-normal with `LARP_THIN_PRIORITY`) while it holds the
         // lock, as the frame pass is; put back before the lock goes.
-        let _boost = if crate::perf_flags::heap_pass_lean() { super::PassBoost::raise() } else { super::PassBoost(None) };
+        let _boost = if crate::perf_flags::heap_pass_boost() { super::PassBoost::raise() } else { super::PassBoost(None) };
         let started = std::time::Instant::now();
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         // The title heap is alive while its host heap's picks are kept: its
@@ -6980,7 +6980,7 @@ impl State {
         };
         // `VODKA_HEAP_PASS_LEAN`: raised while it holds the lock ([`PassBoost`]).
         let lean = crate::perf_flags::heap_pass_lean();
-        let boost = if lean { PassBoost::raise() } else { PassBoost(None) };
+        let boost = if crate::perf_flags::heap_pass_boost() { PassBoost::raise() } else { PassBoost(None) };
         let started = std::time::Instant::now();
         prepass::kick(heap);
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
