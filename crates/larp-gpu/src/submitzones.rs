@@ -319,11 +319,51 @@ pub(crate) mod stats {
         /// `Batch::flush`: the refreshes gathered, done (all of a
         /// submission's, or before a step that writes title memory).
         Flush,
+        // The submission's sends around its lists (the "small_send" stage
+        // and its first drain), one by one:
+        /// `Host::heap_send`: the fed heap's writes recorded.
+        HeapSend,
+        /// `Host::pieces_send`.
+        PiecesSend,
+        /// `Host::small_send`: taken buffers' and objects' bytes recorded.
+        SmallSend,
+        /// `CopyBatch::flush`: the copy list closed and sent.
+        CopyFlush,
+        /// `Host::signal_copies`.
+        SignalCopies,
+        /// `VODKA_EARLY_PRELUDE` / `VODKA_EARLY_MIPS`: the copy queue
+        /// waited for and the held layer lists sent early.
+        EarlySend,
+        /// `crate::sparse::send` and `crate::poolheap::send`.
+        TileSends,
+        /// Every `ExecuteCommandLists` through `crate::residency`, on any
+        /// thread and queue (also inside the parts above).
+        Ecl,
     }
 
-    const PARTS: usize = Part::Flush as usize + 1;
-    const PART_NAMES: [&str; PARTS] =
-        ["deferred", "before_steps", "fill_wait", "prelude", "flush_prelude", "close", "rest", "batch_flush"];
+    const PARTS: usize = Part::Ecl as usize + 1;
+    const PART_NAMES: [&str; PARTS] = [
+        "deferred",
+        "before_steps",
+        "fill_wait",
+        "prelude",
+        "flush_prelude",
+        "close",
+        "rest",
+        "batch_flush",
+        "heap_send",
+        "pieces_send",
+        "small_send",
+        "copy_flush",
+        "signal_copies",
+        "early_send",
+        "tile_sends",
+        "ecl",
+    ];
+
+    /// The frame number at the last line ([`line`]): the counts are of the
+    /// whole interval between lines.
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
     static PART_NS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
     static PART_N: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
 
@@ -437,6 +477,11 @@ pub(crate) mod stats {
         if !on() || frames <= 0.0 {
             return;
         }
+        // The caller's `frames` are the meter's last second; the counts are
+        // of the whole interval since the last line.
+        let now = crate::frame::current();
+        let last = LAST_FRAME.swap(now, Ordering::Relaxed);
+        let frames = if last != 0 && now > last { (now - last) as f64 } else { frames };
         let take = |ns: &[AtomicU64], n: &[AtomicU64], names: &[&str]| {
             use std::fmt::Write;
             let mut out = String::new();
@@ -453,7 +498,7 @@ pub(crate) mod stats {
         let parts = take(&PART_NS, &PART_N, &PART_NAMES);
         let steps = take(&STEP_NS, &STEP_N, &STEP_NAMES);
         tracing::info!(
-            "submit stats (VODKA_SUBMIT_STATS), a frame (ms/count): places and stages:{places} | per-list loop:{parts} | steps:{steps}"
+            "submit stats (VODKA_SUBMIT_STATS), a frame over {frames:.0} frames (ms/count): places and stages:{places} | per-list loop:{parts} | steps:{steps}"
         );
     }
 }

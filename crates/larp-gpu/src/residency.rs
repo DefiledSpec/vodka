@@ -150,10 +150,12 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
 /// kept alive until the GPU completes the batch.
 #[track_caller]
 pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    let stat_at = crate::submitzones::stats::start();
     gate(queue);
     // SAFETY: the caller meets ExecuteCommandLists' requirements
     // (`VODKA_GPU_PROFILE`: timed there, `crate::gpuprofile`).
     unsafe { crate::gpuprofile::execute(queue, lists) };
+    crate::submitzones::stats::part(crate::submitzones::stats::Part::Ecl, stat_at);
 }
 
 /// [`execute`] without the wait for pending paging, for lists that name no
@@ -167,8 +169,10 @@ pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12C
 /// As [`execute`]; and the lists reference no texture.
 #[track_caller]
 pub(crate) unsafe fn execute_buffers_only(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    let stat_at = crate::submitzones::stats::start();
     // SAFETY: the caller meets ExecuteCommandLists' requirements.
     unsafe { crate::gpuprofile::execute(queue, lists) };
+    crate::submitzones::stats::part(crate::submitzones::stats::Part::Ecl, stat_at);
 }
 
 fn gate(queue: &ID3D12CommandQueue) {

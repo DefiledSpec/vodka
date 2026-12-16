@@ -11784,16 +11784,27 @@ impl Host {
         if !own {
             // Overlap the first drain with title preparation. Own submissions
             // have no title work to overlap and use only the final drain.
+            use crate::submitzones::stats::{Part as StatPart, part as stat_part, start as stat_start};
             if crate::heapfeed::queued() {
                 crate::submitzones::to(crate::submitzones::Place::SmallSend);
+                let stat_at = stat_start();
                 self.heap_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
+                stat_part(StatPart::HeapSend, stat_at);
             }
+            let stat_at = stat_start();
             self.pieces_send(&mut copy_batch);
+            stat_part(StatPart::PiecesSend, stat_at);
             if crate::shadow::owned_sends_waiting() {
+                let stat_at = stat_start();
                 self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
+                stat_part(StatPart::SmallSend, stat_at);
             }
+            let stat_at = stat_start();
             copy_batch.flush(self, this_submission);
+            stat_part(StatPart::CopyFlush, stat_at);
+            let stat_at = stat_start();
             self.signal_copies();
+            stat_part(StatPart::SignalCopies, stat_at);
             // `VODKA_EARLY_MIPS` / `VODKA_EARLY_PRELUDE`: the layer's lists
             // made so far go to the graphics queue now, ahead of this
             // submission's lists as when held, instead of waiting for its
@@ -11814,10 +11825,12 @@ impl Host {
                 if (mips || crate::perf_flags::early_prelude()) && !prelude.is_empty() {
                     EARLY_SENDS[0].fetch_add(1, Ordering::Relaxed);
                     EARLY_SENDS[1].fetch_add(prelude.lists.len() as u64, Ordering::Relaxed);
+                    let stat_at = stat_start();
                     // Behind the copy queue's copies so far, as at the
                     // submission's own send: the held lists may read them.
                     self.behind_copies(crate::queues::GRAPHICS);
                     self.flush_prelude_sends(prelude);
+                    stat_part(StatPart::EarlySend, stat_at);
                 }
             }
         }
@@ -12113,19 +12126,27 @@ impl Host {
         crate::shadow::object_check_sweep();
         // Take the pieces and their mappings alongside the other late uploads.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+        let stat_at = stat_start();
         self.pieces_send(&mut copy_batch);
+        stat_part(StatPart::PiecesSend, stat_at);
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::shadow::owned_sends_waiting() {
+            let stat_at = stat_start();
             self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
+            stat_part(StatPart::SmallSend, stat_at);
         }
         // Drain the fed-heap writes announced during preparation. The
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
+            let stat_at = stat_start();
             self.heap_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
+            stat_part(StatPart::HeapSend, stat_at);
         }
+        let stat_at = stat_start();
         copy_batch.flush(self, this_submission);
+        stat_part(StatPart::CopyFlush, stat_at);
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
@@ -12135,7 +12156,10 @@ impl Host {
         let mut cut_executed = CutExecuted::executed(this_submission);
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
+        let stat_at = stat_start();
         self.signal_copies();
+        stat_part(StatPart::SignalCopies, stat_at);
+        let stat_at = stat_start();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -12143,6 +12167,7 @@ impl Host {
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
+        stat_part(StatPart::TileSends, stat_at);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
