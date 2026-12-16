@@ -1261,8 +1261,10 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait_for_copy(list, crate::barriers::Wait::CopyBefore, &from.buffer, Some(&to.buffer));
-    list.note_gpu_work();
+    // (With `VODKA_COPY_RUNS`, copies one after another share their waits:
+    // `crate::barriers::runs`.)
+    crate::barriers::copy_on_card(list, crate::barriers::Wait::CopyBefore, (&from.buffer, at), (&to.buffer, into), len);
+    list.note_gpu_copy(|| false);
     list.bump_indirect_epoch();
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
@@ -1287,7 +1289,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait_for_copy(list, crate::barriers::Wait::CopyAfter, &from.buffer, Some(&to.buffer));
+    crate::barriers::copy_on_card(list, crate::barriers::Wait::CopyAfter, (&from.buffer, at), (&to.buffer, into), len);
     true
 }
 

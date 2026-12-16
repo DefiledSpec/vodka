@@ -2686,6 +2686,14 @@ pub(crate) struct HostList {
     /// or list close (`HostList::queue_barriers` / `flush_pending_barriers`).
     has_pending_barriers: std::sync::atomic::AtomicBool,
     pending_barriers: Mutex<crate::barriers::Batch>,
+    /// `VODKA_COPY_RUNS`: the list's run of copies on the card
+    /// (`crate::barriers::runs`), and whether one is open (its closing wait
+    /// owed before anything else is recorded).
+    copy_run: Mutex<crate::barriers::runs::Run>,
+    copy_run_open: std::sync::atomic::AtomicBool,
+    /// `VODKA_GPU_TIMING`: its barrier calls' timestamps
+    /// (`crate::barriers::gputime`).
+    pub(crate) bar_times: crate::barriers::gputime::OnList,
     /// A logically closed title recording whose worker left the native list
     /// open. Only the submitter can append commands after that handoff.
     pending_close: std::sync::atomic::AtomicBool,
@@ -8140,6 +8148,9 @@ impl Host {
                 barrier_batches: Mutex::default(),
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
+                copy_run: Mutex::default(),
+                copy_run_open: std::sync::atomic::AtomicBool::new(false),
+                bar_times: crate::barriers::gputime::OnList::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicU16::new(0),
                 _alive: Counted::new(),
@@ -8668,6 +8679,10 @@ impl Host {
         if plan.is_empty() {
             return;
         }
+        if crate::perf_flags::copies_on_graphics() {
+            self.copy_send_on_graphics(number, copies, plan);
+            return;
+        }
         let Some((lease, list)) = self.copy_list() else {
             fail(format_args!("no list for the copy queue"));
         };
@@ -8705,6 +8720,73 @@ impl Host {
         }
         COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
         COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+    }
+
+    /// `VODKA_COPIES_ON_GRAPHICS` ([`crate::perf_flags::copies_on_graphics`]):
+    /// [`Host::copy_send`]'s copies of `plan` in a list of the graphics
+    /// queue's, sent in an `ExecuteCommandLists` of its own ahead of
+    /// submission `number`'s lists. The queue runs them before what is sent
+    /// to it after them, and the call's end makes their writes seen by it;
+    /// a compute queue submission goes behind them as behind every send of
+    /// the layer's to the graphics queue (`sends_made`,
+    /// [`Host::sends_signal`]). The list is kept until submission `number`
+    /// has finished ([`keep_small`]), which runs behind it on the graphics
+    /// queue, or on the compute queue behind the sends' signal; what the
+    /// copies read and write is the caller's to keep until then, as for the
+    /// copy queue. Nothing goes to the copy queue, so no host queue waits
+    /// for it ([`Host::behind_copies`]).
+    fn copy_send_on_graphics<R: std::borrow::Borrow<ID3D12Resource>>(
+        &self,
+        number: u64,
+        copies: &[CopyUp<R>],
+        plan: copy_stream::Plan,
+    ) {
+        let upload = |index: usize| copies[index].upload();
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no graphics list for the copy queue's uploads"));
+        };
+        // A send the compute queue's submissions go behind
+        // ([`Host::sends_signal`]), as a new tile mapping is
+        // ([`Host::tiles_send`]). Not put behind the compute flights in the
+        // air ([`Host::graphics_send`]): the copy queue ran these copies
+        // beside them, and the title keeps work still to run from depending
+        // on what they overwrite ([`Host::small_send`]).
+        self.sends_made.store(true, Ordering::Relaxed);
+        crate::cardzones::layer(&list, true, "layer: copy-queue uploads on the graphics queue");
+        let mut counts = [0; 2 * COPY_CLASSES];
+        // SAFETY: the list's last submission finished; the caller keeps the
+        // source and destination buffers alive until this one finishes.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                plan.emit(upload, |index, at, offset, len| {
+                    let copy = &copies[index];
+                    list.CopyBufferRegion(copy.to.borrow(), at, copy.from.borrow(), offset, len);
+                    counts[2 * copy.class as usize] += 1;
+                    counts[2 * copy.class as usize + 1] += len;
+                });
+                crate::cardzones::layer_close(&list);
+                list.Close()?;
+                let graphics = &self.queues[crate::queues::GRAPHICS];
+                if crate::perf_flags::copy_gate() {
+                    crate::residency::execute(graphics, &[Some((*list).clone())]);
+                } else {
+                    crate::residency::execute_buffers_only(graphics, &[Some((*list).clone())]);
+                }
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("the copy queue's uploads could not be sent on the graphics queue ({e})"));
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+        keep_small(number, (lease, list), Vec::new());
+        for (counter, count) in COPY_COUNTS.iter().zip(counts) {
+            if count != 0 {
+                counter.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        crate::barriers::totals::add([(crate::barriers::totals::GRAPHICS_COPY_SENDS, 1)]);
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
@@ -8751,6 +8833,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        crate::barriers::totals::add([(crate::barriers::totals::COPY_QUEUE_WAITS, 1)]);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
@@ -10484,6 +10567,7 @@ impl Host {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
                         read_backs(flight.lists[i].host());
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
+                        crate::barriers::gputime::landed(flight.lists[i].host());
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     if let Some(card) = flight.card {
@@ -12635,6 +12719,7 @@ impl HostList {
 
     fn close_native(&self) {
         self.flush_pending_barriers();
+        crate::barriers::gputime::close(self);
         if self.has_gpu_work() {
             crate::cardzones::close(self);
         } else {
@@ -12745,6 +12830,10 @@ impl HostList {
         if self.has_pending_barriers.swap(false, Ordering::Relaxed) {
             self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        if self.copy_run_open.swap(false, Ordering::Relaxed) {
+            self.copy_run.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        self.bar_times.reset();
         self.indirect_epoch.store(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
@@ -12831,9 +12920,11 @@ impl HostList {
         globals: &[crate::barriers::Global],
         textures: &[crate::barriers::Texture],
     ) {
+        // A run of copies on the card ends ahead of the title's barriers.
+        self.end_copy_run();
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
         if !pending.try_merge(globals, textures) {
-            pending.record(&self.list7);
+            pending.record_on(self);
             pending.clear();
             let _ = pending.try_merge(globals, textures);
         }
@@ -12841,10 +12932,11 @@ impl HostList {
     }
 
     /// Flushes any coalesced enhanced barriers onto `self.list7` before a GPU
-    /// action, legacy barrier, timestamp query, or list close.
+    /// action, legacy barrier, timestamp query, or list close; and ends the
+    /// list's run of copies on the card (`VODKA_COPY_RUNS`) first.
     #[inline(always)]
     pub(crate) fn flush_pending_barriers(&self) {
-        if !self.has_pending_barriers.load(Ordering::Relaxed) {
+        if !self.has_pending_barriers.load(Ordering::Relaxed) && !self.copy_run_open.load(Ordering::Relaxed) {
             return;
         }
         self.flush_pending_barriers_slow();
@@ -12852,20 +12944,63 @@ impl HostList {
 
     #[cold]
     fn flush_pending_barriers_slow(&self) {
+        self.end_copy_run();
         if !self.has_pending_barriers.swap(false, Ordering::Relaxed) {
             return;
         }
         // As on a merge conflict, record synchronously while this list
         // owns the batch. Keep both Vec allocations for its next barrier.
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
-        pending.record(&self.list7);
+        pending.record_on(self);
         pending.clear();
+    }
+
+    /// Records the title barriers queued on the list, if any: ahead of a
+    /// copy of a run of copies on the card (`crate::barriers::runs::before`).
+    /// A queued barrier ended the run already ([`HostList::queue_barriers`]).
+    pub(crate) fn flush_queued_title_barriers(&self) {
+        if self.has_pending_barriers.load(Ordering::Relaxed) {
+            self.flush_pending_barriers_slow();
+        }
+    }
+
+    /// `VODKA_COPY_RUNS`: the list's run of copies on the card.
+    pub(crate) fn copy_run(&self) -> std::sync::MutexGuard<'_, crate::barriers::runs::Run> {
+        self.copy_run.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn set_copy_run_open(&self, open: bool) {
+        self.copy_run_open.store(open, Ordering::Relaxed);
+    }
+
+    /// Ends the list's run of copies on the card, if one is open: its
+    /// closing wait (`crate::barriers::runs::end`).
+    #[inline(always)]
+    pub(crate) fn end_copy_run(&self) {
+        if self.copy_run_open.load(Ordering::Relaxed) {
+            crate::barriers::runs::end(self);
+        }
+    }
+
+    /// [`HostList::note_gpu_commands`] for a copy on the card behind its
+    /// wait: the title barriers queued go ahead of it, and a run of copies
+    /// it belongs to stays open (`crate::barriers::runs`).
+    #[inline(always)]
+    pub(crate) fn note_gpu_copy(&self, preserves_twin: impl FnOnce() -> bool) {
+        self.flush_queued_title_barriers();
+        self.note_work(preserves_twin);
     }
 
     /// Commands that cannot modify either twin can retain a synchronized depth region.
     #[inline(always)]
     pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
         self.flush_pending_barriers();
+        self.note_work(preserves_twin);
+    }
+
+    /// What a command recorded behind the barriers makes of `gpu_work`.
+    #[inline(always)]
+    fn note_work(&self, preserves_twin: impl FnOnce() -> bool) {
         let work = self.gpu_work.load(Ordering::Relaxed);
         let next = work_after_command(work, preserves_twin);
         if next != work {
@@ -12932,6 +13067,7 @@ impl HostList {
     fn fold_barriers(&self, enabled: bool, take: bool) -> Option<Vec<crate::barriers::Batch>> {
         if enabled && self.gpu_work.load(Ordering::Relaxed) == GPU_BARRIERS {
             self.zones.reset();
+            self.bar_times.reset();
             let mut batches = self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner());
             return Some(if take { std::mem::take(&mut *batches) } else { batches.clone() });
         }
@@ -13537,11 +13673,11 @@ impl HostList {
         let (buffer, at, was_readable) = c.alloc(host, room)?;
         let buffer = buffer.clone();
         // Only the private Pool::Bind slab is written, never a depth twin.
-        self.note_gpu_commands(|| true);
+        self.note_gpu_copy(|| true);
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            crate::barriers::card_copy_before(self, Some(&shadow.buffer), &buffer, was_readable);
+            crate::barriers::card_copy_before(self, Some((&shadow.buffer, offset, len)), (&buffer, at, room), was_readable);
             self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
             crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
             c.readable = true;
@@ -13592,10 +13728,10 @@ impl HostList {
         let buffer = buffer.clone();
         let src = (copy_len > 0).then_some(&shadow.buffer);
         // Both the copy and its zero fill write only the private Pool::Bind slab.
-        self.note_gpu_commands(|| true);
+        self.note_gpu_copy(|| true);
         // SAFETY: an open list; all buffer ranges verified above.
         unsafe {
-            crate::barriers::card_copy_before(self, src, &buffer, was_readable);
+            crate::barriers::card_copy_before(self, src.map(|s| (s, offset, copy_len)), (&buffer, at, room), was_readable);
             if copy_len > 0 {
                 self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, copy_len);
             }

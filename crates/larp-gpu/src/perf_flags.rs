@@ -75,8 +75,84 @@ pub(crate) fn upload_heap_retain() -> bool {
 /// keeps them out of the pipeline warm manifest's identity
 /// (`crate::pipeline::manifest`): none changes a pipeline.
 #[cfg(test)]
-pub(crate) const VODKA_SWITCHES: &[&str] =
-    &[PARK_CLOSE, FOLD_BARRIERS, COPY_GATE, FILL_NOW, SINGLES_AT_ONCE, PRIORITY_CACHE, HEAP_PASS_NOWAIT, LPT_FIXED_PRIORITY, NO_CONST_POOL, RT_REFIT];
+pub(crate) const VODKA_SWITCHES: &[&str] = &[
+    PARK_CLOSE,
+    FOLD_BARRIERS,
+    COPY_GATE,
+    FILL_NOW,
+    SINGLES_AT_ONCE,
+    PRIORITY_CACHE,
+    HEAP_PASS_NOWAIT,
+    LPT_FIXED_PRIORITY,
+    NO_CONST_POOL,
+    RT_REFIT,
+    COPY_RUNS,
+    COPIES_ON_GRAPHICS,
+    GPU_TIMING,
+];
+
+const COPY_RUNS: &str = "VODKA_COPY_RUNS";
+
+/// `VODKA_COPY_RUNS=1`, a test of GPU time (default off): copies on the
+/// card that follow one another in a title list with nothing between them
+/// (the title's buffer copies of memory the GPU owns, `crate::list`
+/// `copy_owned`; a list's constants copied on the card,
+/// `crate::host::HostList::card_constants_at` / `card_srv_padded`) share
+/// one wait before the first and one behind the last, where each had its
+/// own two (`crate::barriers::runs`). A copy whose ranges meet an earlier
+/// copy's of the run (one of them writing) ends the run first. The wait
+/// before a constants copy no longer names the list's constants buffer: the
+/// copy writes bytes of it no command has read since it was handed out.
+/// Off: every copy waits as before. Read once.
+#[inline]
+pub(crate) fn copy_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(COPY_RUNS).ok().as_deref());
+        tracing::info!(on, "perf: back-to-back copies on the card share their waits ({COPY_RUNS})");
+        on
+    })
+}
+
+const COPIES_ON_GRAPHICS: &str = "VODKA_COPIES_ON_GRAPHICS";
+
+/// `VODKA_COPIES_ON_GRAPHICS=1`, a test of GPU idle (default off): the
+/// uploads that went to the copy queue (`crate::host::Host::copy_send`: the
+/// fed heap's bytes, taken buffers and buffer objects, pieces) go to the
+/// graphics queue instead, in an `ExecuteCommandLists` of their own ahead of
+/// the submission, which the queue runs in order. The graphics queue then
+/// has no wait for the copy queue to make (`Host::behind_copies`), whose
+/// round trip through the system's scheduler left it idle. A compute queue
+/// submission goes behind them as behind the layer's other sends to the
+/// graphics queue (`Host::sends_signal`); the graphics queue does not wait
+/// for compute work in the air for them, as the copy queue did not. Read
+/// once.
+#[inline]
+pub(crate) fn copies_on_graphics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(COPIES_ON_GRAPHICS).ok().as_deref());
+        tracing::info!(on, "perf: copy-queue uploads sent on the graphics queue ({COPIES_ON_GRAPHICS})");
+        on
+    })
+}
+
+const GPU_TIMING: &str = "VODKA_GPU_TIMING";
+
+/// `VODKA_GPU_TIMING=1`, a measurement (default off): a timestamp of the
+/// card's ahead of and behind each `Barrier` call of the layer's into a
+/// title list on the graphics queue, read when the list's flight lands
+/// (nothing waits for them), and a `gpu barriers:` line every ~10 s with
+/// the barriers line (`crate::barriers::gputime`). Read once.
+#[inline]
+pub(crate) fn gpu_timing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(GPU_TIMING).ok().as_deref());
+        tracing::info!(on, "perf: card timestamps around barrier calls ({GPU_TIMING})");
+        on
+    })
+}
 
 const RT_REFIT: &str = "VODKA_RT_REFIT";
 
