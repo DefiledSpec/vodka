@@ -5093,6 +5093,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if jobs.is_empty() {
         return false;
     }
+    // `VODKA_GPU_PROFILE`: the card's time for all of it, to the return.
+    let _profiled = crate::gpuprofile::section(l, "layer: ray-tracing structure builds (with their position copies)");
     // Claim the writes before preparing instance arrays. An outstanding
     // cross-list copy must still see its exact source on every execution.
     let mut access = ListAccess::new(l.id());

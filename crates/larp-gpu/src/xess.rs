@@ -630,6 +630,7 @@ pub(crate) fn dispatch(
         descriptor_heap_offset: 0,
     };
     crate::cardzones::own(list, "layer: upscaler (XeSS)");
+    let _profiled = crate::gpuprofile::section(list, "layer: upscaler (XeSS)");
     // SAFETY: an initialised context, an open host list and live host
     // resources in the states the runtime asks.
     let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };

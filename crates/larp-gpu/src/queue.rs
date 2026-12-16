@@ -245,6 +245,10 @@ fn submit_cut(this: This, lists: &[This]) {
         crate::submitahead::push_lists(ahead, began);
         return;
     }
+    // `VODKA_GPU_PROFILE`: the submission's number in the frame, for its
+    // host lists' names (`crate::gpuprofile`).
+    let profiled = crate::gpuprofile::on().then(|| crate::gpuprofile::title_submission(this as usize, queue(this).kind));
+    let mut place = 0u32;
     let held = lock(&queue(this).held);
     let first = if held.is_empty() {
         lists
@@ -279,6 +283,9 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
+        if let Some(sub) = profiled {
+            crate::gpuprofile::tag(sub, &mut place, &taken, &order);
+        }
         host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
     } else if first > 0 && !late {
         let now: Vec<_> = lists[..first]
@@ -299,6 +306,11 @@ fn submit_cut(this: This, lists: &[This]) {
     crate::dlssfg::submitted(lists);
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
+        if let Some(sub) = profiled {
+            for (_, taken, order) in &parts {
+                crate::gpuprofile::tag(sub, &mut place, taken, order);
+            }
+        }
         static SEEN: AtomicU64 = AtomicU64::new(0);
         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::debug!(
@@ -344,6 +356,17 @@ impl Ahead {
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
         let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
+        // `VODKA_GPU_PROFILE`: the host lists' names (`crate::gpuprofile`).
+        if crate::gpuprofile::on() {
+            let sub = crate::gpuprofile::title_submission(this as usize, queue(this).kind);
+            let mut place = 0;
+            for (taken, order) in &head {
+                crate::gpuprofile::tag(sub, &mut place, taken, order);
+            }
+            for (_, taken, order) in &tail {
+                crate::gpuprofile::tag(sub, &mut place, taken, order);
+            }
+        }
         Ahead {
             queue: this as usize,
             to: crate::queues::for_kind(queue(this).kind),

@@ -148,10 +148,12 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
 /// # Safety
 /// The lists must be closed, valid for this queue, and their resources
 /// kept alive until the GPU completes the batch.
+#[track_caller]
 pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
     gate(queue);
-    // SAFETY: the caller meets ExecuteCommandLists' requirements.
-    unsafe { queue.ExecuteCommandLists(lists) };
+    // SAFETY: the caller meets ExecuteCommandLists' requirements
+    // (`VODKA_GPU_PROFILE`: timed there, `crate::gpuprofile`).
+    unsafe { crate::gpuprofile::execute(queue, lists) };
 }
 
 /// [`execute`] without the wait for pending paging, for lists that name no
@@ -163,9 +165,10 @@ pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12C
 ///
 /// # Safety
 /// As [`execute`]; and the lists reference no texture.
+#[track_caller]
 pub(crate) unsafe fn execute_buffers_only(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
     // SAFETY: the caller meets ExecuteCommandLists' requirements.
-    unsafe { queue.ExecuteCommandLists(lists) };
+    unsafe { crate::gpuprofile::execute(queue, lists) };
 }
 
 fn gate(queue: &ID3D12CommandQueue) {

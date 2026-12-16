@@ -6960,6 +6960,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        crate::gpuprofile::count(list, crate::gpuprofile::DISPATCH);
         self.rect_indirect_cache = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -7842,6 +7843,7 @@ impl State {
         if self.masked_out() {
             return;
         }
+        crate::gpuprofile::count(list, crate::gpuprofile::DRAW);
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that, said once.
         let x = if x > 65_535 {
@@ -10790,6 +10792,7 @@ impl State {
         if self.masked_out() {
             return;
         }
+        crate::gpuprofile::count(list, crate::gpuprofile::DRAW);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let prepared = self.prepare_for(list, false);
@@ -10972,6 +10975,7 @@ impl State {
         if self.masked_out() {
             return;
         }
+        crate::gpuprofile::count(list, crate::gpuprofile::DRAW);
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         let draw = resolve_indexed(self.topology, || {
@@ -11059,6 +11063,7 @@ impl State {
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
     ) -> bool {
+        crate::gpuprofile::count(list, crate::gpuprofile::INDIRECT);
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]

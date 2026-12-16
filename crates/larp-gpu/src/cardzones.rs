@@ -406,6 +406,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+    crate::gpuprofile::name_list(list, name);
     if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
@@ -466,6 +467,7 @@ static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
+    crate::gpuprofile::behind(queue, what);
     if times() {
         WAITS[queue].fetch_or(what, Ordering::Relaxed);
     }
