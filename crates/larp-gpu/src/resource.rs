@@ -2486,6 +2486,24 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER && !matches!(r.backing, Backing::Handle(_))).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// The title memory an object takes, `[start, end)`: a buffer's width, a
+/// texture's console layout rounded to its alignment (as it was placed);
+/// `None` for an object at a loaded handle (no memory) or a layout the
+/// library does not give (`VODKA_BARRIER_CENSUS`,
+/// `crate::barriers::census`).
+pub(crate) fn memory_range(this: This) -> Option<(u64, u64)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if matches!(r.backing, Backing::Handle(_)) {
+        return None;
+    }
+    let start = r.data() as u64;
+    let size = if r.desc.dimension == BUFFER { r.desc.width } else { footprint(&r.desc)?.size };
+    Some((start, start.checked_add(size.max(1))?))
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {

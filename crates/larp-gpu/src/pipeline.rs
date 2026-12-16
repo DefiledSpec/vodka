@@ -71,6 +71,9 @@ pub(crate) struct Shader {
     container: Vec<u8>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
+    /// `VODKA_BARRIER_CENSUS`: whether every memory its program reaches is
+    /// one the host can name (`crate::barriers::census::fixed`).
+    census_fixed: crate::barriers::census::Fixed,
     /// First use by the pipeline workers, one bit each for the regular
     /// program and the pixel program with a quad mask. Updated under QUEUE.
     compile_started: std::sync::atomic::AtomicU8,
@@ -182,7 +185,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
                 container: bytes.into_owned(),
-                builder_spilled: OnceLock::new(),
+                builder_spilled: OnceLock::new(), census_fixed: Default::default(),
                 translated: OnceLock::new(),
                 compile_started: Default::default(),
                 unreplaced: OnceLock::new(),
@@ -233,6 +236,16 @@ impl Translated {
 }
 
 impl Shader {
+    /// `VODKA_BARRIER_CENSUS`: its analysis' state.
+    pub(crate) fn census_fixed(&self) -> &crate::barriers::census::Fixed {
+        &self.census_fixed
+    }
+
+    /// The container the title passed.
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
     /// Returns whether this compute shader has a spilled user-data table
     /// (console ray-tracing structure builder), caching the result (#1700).
     pub(crate) fn is_builder_spilled(&self) -> bool {
@@ -683,7 +696,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
         container: Vec::new(),
-        builder_spilled: OnceLock::new(),
+        builder_spilled: OnceLock::new(), census_fixed: Default::default(),
         translated,
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
@@ -1618,7 +1631,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), census_fixed: Default::default(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

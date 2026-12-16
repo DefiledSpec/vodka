@@ -278,6 +278,7 @@ pub(crate) fn line(frames: f64) {
     let counts: [u64; COUNTERS] = std::array::from_fn(|i| TOTAL[i].swap(0, Relaxed));
     tracing::info!("{}", text(&counts, secs, counted));
     super::gputime::line(secs, counted);
+    super::census::line(secs, counted, if counted > 0.0 { counts[CALLS] as f64 / counted } else { 0.0 });
 }
 
 #[cfg(test)]

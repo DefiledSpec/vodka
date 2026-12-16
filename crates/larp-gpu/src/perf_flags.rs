@@ -98,6 +98,7 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     EARLY_PRELUDE,
     EARLY_MIPS,
     PRESENT_AHEAD,
+    BARRIER_CENSUS,
 ];
 
 const COPY_RUNS: &str = "VODKA_COPY_RUNS";
@@ -454,6 +455,28 @@ pub(crate) fn present_ahead() -> bool {
     *ON.get_or_init(|| {
         let on = opt_in(std::env::var(PRESENT_AHEAD).ok().as_deref());
         tracing::info!(on, "perf: the title's present queued on larp-submit-ahead, not waited for ({PRESENT_AHEAD})");
+        on
+    })
+}
+
+const BARRIER_CENSUS: &str = "VODKA_BARRIER_CENSUS";
+
+/// `VODKA_BARRIER_CENSUS=1`, a measurement (default off; nothing recorded
+/// changes): each host list's draws, dispatches and indirect executions are
+/// given the title memory they read and write, and the title's barrier
+/// calls of global barriers only are followed as if held back until a
+/// command meets the work before them; a `barrier hazards:` line every
+/// ~10 s with the barriers line says, per frame, how many order no data
+/// hazard (would merge), how many order a real one, and how many the host
+/// cannot tell (`crate::barriers::census`). Costs CPU time on the
+/// recording threads and one idle background thread that analyses each
+/// shader once. Read once.
+#[inline]
+pub(crate) fn barrier_census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(BARRIER_CENSUS).ok().as_deref());
+        tracing::info!(on, "perf: census of the data hazards the title's barriers order ({BARRIER_CENSUS})");
         on
     })
 }

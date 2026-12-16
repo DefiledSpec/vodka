@@ -2893,6 +2893,9 @@ pub(crate) struct HostList {
     /// or list close (`HostList::queue_barriers` / `flush_pending_barriers`).
     has_pending_barriers: std::sync::atomic::AtomicBool,
     pending_barriers: Mutex<crate::barriers::Batch>,
+    /// `VODKA_BARRIER_CENSUS`: the list's simulation
+    /// (`crate::barriers::census::Sim`).
+    census: Mutex<crate::barriers::census::Sim>,
     /// `VODKA_COPY_RUNS`: the list's run of copies on the card
     /// (`crate::barriers::runs`), and whether one is open (its closing wait
     /// owed before anything else is recorded).
@@ -8394,6 +8397,7 @@ impl Host {
                 barrier_batches: Mutex::default(),
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
+                census: Mutex::default(),
                 copy_run: Mutex::default(),
                 copy_run_open: std::sync::atomic::AtomicBool::new(false),
                 bar_times: crate::barriers::gputime::OnList::default(),
@@ -12951,6 +12955,9 @@ impl HostList {
     }
 
     fn prepare_close(&self) {
+        if crate::barriers::census::on() {
+            self.census().end(self.id());
+        }
         self.flush_pending_barriers();
         crate::query::close(self);
         self.card_budget_out();
@@ -13184,6 +13191,9 @@ impl HostList {
     /// list's run of copies on the card (`VODKA_COPY_RUNS`) first.
     #[inline(always)]
     pub(crate) fn flush_pending_barriers(&self) {
+        if crate::barriers::census::on() && !crate::barriers::census::take_in_work() {
+            self.census().host(self.id());
+        }
         if !self.has_pending_barriers.load(Ordering::Relaxed) && !self.copy_run_open.load(Ordering::Relaxed) {
             return;
         }
@@ -13207,6 +13217,9 @@ impl HostList {
     /// copy of a run of copies on the card (`crate::barriers::runs::before`).
     /// A queued barrier ended the run already ([`HostList::queue_barriers`]).
     pub(crate) fn flush_queued_title_barriers(&self) {
+        if crate::barriers::census::on() {
+            self.census().host(self.id());
+        }
         if self.has_pending_barriers.load(Ordering::Relaxed) {
             self.flush_pending_barriers_slow();
         }
@@ -14715,6 +14728,11 @@ impl HostList {
     /// The list's number since its last reset ([`HostList::id`]).
     pub(crate) fn id(&self) -> u64 {
         self.id.load(Ordering::Relaxed)
+    }
+
+    /// `VODKA_BARRIER_CENSUS`: the list's simulation.
+    pub(crate) fn census(&self) -> std::sync::MutexGuard<'_, crate::barriers::census::Sim> {
+        self.census.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// What `crate::barriers` keeps of the list's draws and barrier calls.

@@ -91,6 +91,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+pub(crate) mod census;
 pub(crate) mod gputime;
 pub(crate) mod runs;
 pub(crate) mod totals;
@@ -2134,6 +2135,13 @@ fn groups_on(list: &HostList, count: u32, groups: *const u8, title_call: bool) -
             }));
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
+            if census::on() {
+                let hard = !title_call
+                    || !read.twins.is_empty()
+                    || !read.twin_waits.is_empty()
+                    || !census::holdable(&read.kept, !read.textures.is_empty());
+                list.census().title(list.id(), &read.kept, hard);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if read.twins.is_empty() {
@@ -2192,6 +2200,9 @@ pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     totals::add([(totals::SYNCS, 1)]);
+    if census::on() {
+        list.census().title(list.id(), &[FULL], true);
+    }
     list.note_barriers(&[FULL], &[]);
     list.bump_indirect_epoch();
     if coalesce_list_barriers() {

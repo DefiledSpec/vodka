@@ -4248,7 +4248,7 @@ mod tests {
             hash: hash.to_owned(),
             cull: false,
             container: Vec::new(),
-            builder_spilled: OnceLock::new(),
+            builder_spilled: OnceLock::new(), census_fixed: Default::default(),
             compile_started: Default::default(),
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),

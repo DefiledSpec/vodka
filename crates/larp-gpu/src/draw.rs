@@ -634,6 +634,9 @@ pub(crate) struct State {
     /// ([`State::note_views`]).
     #[cfg(feature = "diagnostics")]
     views: Views,
+    /// `VODKA_BARRIER_CENSUS`: the memory of the command in hand
+    /// ([`State::census_work`]), kept for its vectors.
+    census: crate::barriers::census::Access,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -4495,6 +4498,7 @@ impl State {
             quad_unused,
             #[cfg(feature = "diagnostics")]
             views,
+            census,
             host_pipeline,
             host_roots,
             sent: _,
@@ -4592,6 +4596,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         views.reuse();
+        census.clear();
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
@@ -7019,6 +7024,9 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        if crate::barriers::census::on() {
+            self.census_work(list, true, &[]);
+        }
         list.note_gpu_commands(|| {
             p.stages.first().is_some_and(|stage| {
                 let shader = stage.translated();
@@ -7867,6 +7875,9 @@ impl State {
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            if crate::barriers::census::on() {
+                self.census_work(list, false, &[]);
+            }
             list.note_gpu_work();
             list.bump_indirect_epoch();
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
@@ -10834,6 +10845,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
+            if crate::barriers::census::on() {
+                self.census_work(list, false, &[]);
+            }
             list.note_gpu_work();
             // SAFETY: an open list with everything set.
             unsafe {
@@ -11017,6 +11031,9 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            if crate::barriers::census::on() {
+                self.census_work(list, false, &[]);
+            }
             list.note_gpu_work();
             // SAFETY: an open list with everything set.
             unsafe {
@@ -11316,6 +11333,16 @@ impl State {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
         }
+        if crate::barriers::census::on() {
+            // The records as the title gave them and as executed, and the count.
+            let read = |at: u64, n: u64| (at, at.saturating_add(n.max(1)));
+            let mut extra = [read(records.address, records.bytes), read(arguments, len), (0, 0)];
+            if let Some(c) = count {
+                extra[2] = read(c, 4);
+            }
+            let n = if count.is_some() { 3 } else { 2 };
+            self.census_work(list, kind == DISPATCH, &extra[..n]);
+        }
         list.note_gpu_work();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -11381,6 +11408,135 @@ impl State {
             inc_drawn();
         }
         true
+    }
+}
+
+impl State {
+    /// `VODKA_BARRIER_CENSUS`: tells `list` the title memory the command
+    /// about to be recorded reads and writes (`crate::barriers::census`),
+    /// or that the host cannot name all of it; `extra`, ranges it also reads
+    /// (an indirect execution's records and count). Every stage's used
+    /// resources (table entries by their view, root views by their size or
+    /// else to the end of their buffer's copy), and for a draw its targets
+    /// and depth (written) and index and vertex buffers.
+    fn census_work(&mut self, list: &HostList, compute: bool, extra: &[(u64, u64)]) {
+        use crate::barriers::census as c;
+        let mut a = std::mem::take(&mut self.census);
+        a.clear();
+        // Root views without a size, resolved after the walk: (address,
+        // written).
+        let mut sizeless: smallvec::SmallVec<[(u64, bool); 4]> = smallvec::SmallVec::new();
+        match crate::pipeline::peek_host_pipeline(self.pipeline as This) {
+            None => a.unknown(c::U_PIPELINE),
+            Some(p) => {
+                let roots = self.roots_ref(compute);
+                for stage in &p.stages {
+                    let t = stage.translated();
+                    if t.replaced {
+                        a.unknown(c::U_REPLACED);
+                    }
+                    match c::fixed(&stage.shader) {
+                        Some(true) => {}
+                        Some(false) => a.unknown(c::U_DYNAMIC),
+                        None => a.unknown(c::U_PENDING),
+                    }
+                    if a.unknown.is_some() {
+                        break;
+                    }
+                    let stores = t.stores || t.stores_images;
+                    for u in &t.used {
+                        let write = match u.kind {
+                            ResourceType::Uav => stores,
+                            ResourceType::Srv | ResourceType::Cbv => false,
+                            ResourceType::Sampler => continue,
+                            ResourceType::Other(_) => {
+                                a.unknown(c::U_VIEW);
+                                continue;
+                            }
+                        };
+                        match (u.root, roots.get(usize::from(u.slot))) {
+                            (RootType::Table, Some(&Root::Table(table))) => census_view(
+                                &mut a,
+                                crate::descriptor::view(table.wrapping_add(u64::from(u.table_offset_dwords) * 4)),
+                                write,
+                            ),
+                            (RootType::Descriptor, Some(&Root::View(address, size))) if size > 0 => {
+                                a.touch(address.checked_add(size).map(|end| (address, end)), write, c::U_ROOT);
+                            }
+                            (RootType::Descriptor, Some(&Root::View(address, _))) => sizeless.push((address, write)),
+                            (RootType::Constants | RootType::ImmediateSampler, _) => {}
+                            _ => a.unknown(c::U_ROOT),
+                        }
+                    }
+                }
+            }
+        }
+        if a.unknown.is_none() {
+            for (address, write) in sizeless {
+                let range = match self.memo.find_ref(address, 1, Asker::RootSrv) {
+                    Ok(Some(s)) => address.checked_add(s.left(address)).map(|end| (address, end)),
+                    _ => None,
+                };
+                a.touch(range, write, c::U_ROOT);
+            }
+        }
+        if a.unknown.is_none() && !compute {
+            for record in &self.target_views {
+                a.touch(crate::resource::memory_range(record.resource), true, c::U_TARGET);
+            }
+            if let Some(record) = &self.depth_view {
+                a.touch(crate::resource::memory_range(record.resource), true, c::U_TARGET);
+            }
+            if self.index.address != 0 {
+                let i = self.index;
+                a.touch(i.address.checked_add(u64::from(i.size)).map(|end| (i.address, end)), false, c::U_VIEW);
+            }
+            for v in self.vertex.iter().filter(|v| v.address != 0) {
+                a.touch(v.address.checked_add(u64::from(v.size)).map(|end| (v.address, end)), false, c::U_VIEW);
+            }
+        }
+        for &range in extra {
+            a.touch(Some(range), false, c::U_VIEW);
+        }
+        c::work(list, &a);
+        self.census = a;
+    }
+}
+
+/// `VODKA_BARRIER_CENSUS`: the title memory a table entry's view names,
+/// into `a` (`write`: the stage may store through it): a buffer view's range
+/// (its buffer whole when the range cannot be read), a texture's memory, a
+/// placed view's memory; unknown when the entry holds no view record or
+/// the memory cannot be found.
+fn census_view(a: &mut crate::barriers::census::Access, view: Option<View>, write: bool) {
+    use crate::barriers::census::U_VIEW;
+    let Some(view) = view else {
+        a.unknown(U_VIEW);
+        return;
+    };
+    let range = |v: &View| crate::descriptor::host::buffer_range(v).map(|(at, len)| (at, at.saturating_add(len.max(1))));
+    match &view {
+        View::Sampler(_) | View::ConsoleSampler(_) => {}
+        View::Constant(at, size) => {
+            a.touch((*size > 0).then(|| at.checked_add(u64::from(*size)).map(|end| (*at, end))).flatten(), false, U_VIEW);
+        }
+        View::Shader(r, _) => {
+            a.touch(range(&view).or_else(|| crate::resource::memory_range(*r as This)), write, U_VIEW);
+        }
+        View::Unordered(r, counter, _) => {
+            a.touch(range(&view).or_else(|| crate::resource::memory_range(*r as This)), write, U_VIEW);
+            if *counter != 0 {
+                a.touch(crate::resource::memory_range(*counter as This), write, U_VIEW);
+            }
+        }
+        View::Placed(_, resource, desc) => {
+            let placed = || {
+                let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let bytes = crate::resource::placed_bytes(resource)?;
+                at.checked_add(bytes.max(1)).map(|end| (at, end))
+            };
+            a.touch(range(&view).or_else(placed), write, U_VIEW);
+        }
     }
 }
 
