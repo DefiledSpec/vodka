@@ -11912,8 +11912,10 @@ impl Host {
             }
             Some(waits)
         });
+        use crate::submitzones::stats::{Part as StatPart, part as stat_part, start as stat_start};
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
+            let stat_at = stat_start();
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
@@ -11935,9 +11937,13 @@ impl Host {
                     settled += waited;
                 }
             }
+            stat_part(StatPart::FillWait, stat_at);
+            let stat_at = stat_start();
             list.run_deferred(&mut batch);
+            stat_part(StatPart::Deferred, stat_at);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
+            let stat_at = stat_start();
             #[cfg(feature = "diagnostics")]
             if let Some(firsts) = &mut firsts {
                 firsts.push(lists.len());
@@ -11965,9 +11971,12 @@ impl Host {
             let separate = firsts.is_some();
             #[cfg(not(feature = "diagnostics"))]
             let separate = false;
+            stat_part(StatPart::Prelude, stat_at);
             let standalone = if send_title_list || write_mark || separate {
                 let tail = title_tail.take();
+                let stat_at = stat_start();
                 let standalone = self.flush_prelude(queue, this_submission, &mut prelude, tail, &mut lists);
+                stat_part(StatPart::FlushPrelude, stat_at);
                 if let Some(title) = tail {
                     title.finish_pending_close();
                 }
@@ -11975,6 +11984,7 @@ impl Host {
             } else {
                 false
             };
+            let stat_at = stat_start();
             if i == 0 || standalone {
                 crate::cardzones::layers_before(i, queue);
             }
@@ -11993,6 +12003,7 @@ impl Host {
                 crate::gpuprofile::title_list(list, queue);
                 lists.push(Some((*list.list).clone()));
             }
+            stat_part(StatPart::Rest, stat_at);
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
                 title_tail = Some(*list);
             } else {
@@ -12944,7 +12955,9 @@ impl HostList {
 
     fn finish_pending_close(&self) {
         if self.pending_close() {
+            let stat_at = crate::submitzones::stats::start();
             self.close_native();
+            crate::submitzones::stats::part(crate::submitzones::stats::Part::Close, stat_at);
             self.pending_close.store(false, Ordering::Relaxed);
             PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed);
         }
@@ -14759,6 +14772,8 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         let _zone = larp_tracy::zone!("steps of a list");
+        use crate::submitzones::stats::{Step as StatStep, StepTimer};
+        let stat_at = crate::submitzones::stats::start();
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
         {
@@ -14788,7 +14803,19 @@ impl HostList {
         if self.has_dirty(DIRTY_CARD_CLOSED) {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        crate::submitzones::stats::part(crate::submitzones::stats::Part::BeforeSteps, stat_at);
         for step in &self.deferred().copies {
+            // `VODKA_SUBMIT_STATS`: the step's time by kind.
+            let mut stat = StepTimer::new(match step {
+                Step::Copy(..) => StatStep::Copy,
+                Step::Fill(..) => StatStep::Fill,
+                Step::Refresh(..) => StatStep::Refresh,
+                Step::Exact(..) => StatStep::Exact,
+                Step::Run(_) => StatStep::Run,
+                Step::Host(_) => StatStep::Host,
+                Step::HostRead(..) => StatStep::HostRead,
+                Step::GpuWrite(..) => StatStep::GpuWrite,
+            });
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
                 use larp_tracy::location as at;
@@ -14836,6 +14863,7 @@ impl HostList {
                         }
                         #[cfg(feature = "diagnostics")]
                         crate::safecopy::count_step(made, crate::safecopy::how::CARD, len);
+                        stat.kind = StatStep::CopyCard;
                         continue;
                     }
                     batch.title_written();
@@ -14872,6 +14900,7 @@ impl HostList {
                         FILL_LATE[4].fetch_add(len as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         crate::safecopy::count_step(made, crate::safecopy::how::CARD, len);
+                        stat.kind = StatStep::FillCard;
                         continue;
                     }
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
@@ -14966,6 +14995,7 @@ impl HostList {
                     if batch.has(shadow) {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RefreshOne);
                         batch.flush_one(shadow);
+                        stat.kind = StatStep::GpuWriteFlush;
                     }
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
@@ -15027,6 +15057,15 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: FastMap<usize, usize>,
+}
+
+/// `VODKA_SUBMIT_STATS`: a [`Batch::flush`]'s time, counted when it goes.
+struct StatFlush(Option<std::time::Instant>);
+
+impl Drop for StatFlush {
+    fn drop(&mut self) {
+        crate::submitzones::stats::part(crate::submitzones::stats::Part::Flush, self.0);
+    }
 }
 
 /// What a batch has gathered for one copy.
@@ -15172,6 +15211,8 @@ impl Batch {
 
     fn flush(&mut self) {
         let _zone = larp_tracy::zone!("flush: refreshes");
+        let stat_at = crate::submitzones::stats::start();
+        let _stat = StatFlush(stat_at);
         self.index.reuse();
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
@@ -16418,6 +16459,7 @@ impl Meter {
             self.intervals_line();
             crate::submitahead::line(frames);
             early_sends_line(frames);
+            crate::submitzones::stats::line(frames);
             crate::reflex::line();
             crate::draw::heap_pass_line();
             crate::rt::build_line();

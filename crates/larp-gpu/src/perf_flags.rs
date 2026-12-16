@@ -99,7 +99,29 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     EARLY_MIPS,
     PRESENT_AHEAD,
     HEAP_PREPASS,
+    SUBMIT_STATS,
 ];
+
+const SUBMIT_STATS: &str = "VODKA_SUBMIT_STATS";
+
+/// `VODKA_SUBMIT_STATS=1`, a measurement (default off; nothing sent
+/// changes): a `submit stats:` line with the frame line says where the
+/// submitting threads' time goes, per frame: each stage of
+/// `crate::host::Host::submit` and the places around it (the same stages
+/// the profiler's submit zones mark, `crate::submitzones`), the per-list
+/// loop's parts (the steps, the preludes and folded barriers, the
+/// maintenance lists recorded and closed, the parked title lists' native
+/// `Close`), and the steps by kind (count and microseconds). Each step is
+/// timed, so the loop runs a little slower with it on. Read once.
+#[inline]
+pub(crate) fn submit_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(SUBMIT_STATS).ok().as_deref());
+        tracing::info!(on, "perf: where the submitting threads' time goes, a line with the frame line ({SUBMIT_STATS})");
+        on
+    })
+}
 
 const COPY_RUNS: &str = "VODKA_COPY_RUNS";
 
