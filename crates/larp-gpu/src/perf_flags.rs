@@ -99,6 +99,7 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     EARLY_MIPS,
     PRESENT_AHEAD,
     BARRIER_CENSUS,
+    BARRIER_DROP,
     HEAP_PREPASS,
 ];
 
@@ -458,6 +459,50 @@ pub(crate) fn present_ahead() -> bool {
         tracing::info!(on, "perf: the title's present queued on larp-submit-ahead, not waited for ({PRESENT_AHEAD})");
         on
     })
+}
+
+const BARRIER_DROP: &str = "VODKA_BARRIER_DROP";
+
+/// `VODKA_BARRIER_DROP=title-buffer|title-all`, a DIAGNOSTIC (default off;
+/// the picture is expected to be wrong with it): an upper bound of what the
+/// title's barriers cost the card. 1, `title-buffer`: the title's buffer
+/// barrier entries (each a global barrier on the host) are not recorded,
+/// except those ordering indirect arguments or counts after them
+/// (`Global::orders_indirect`, SyncAfter ALL included), those with copy or
+/// resolve sync or access, and those with ray-tracing sync or access.
+/// 2, `title-all`: also the title's texture entries that change no layout
+/// (same layout before and after, no discard, not a depth twin's), and
+/// the unordered-access barriers of its legacy `ResourceBarrier` calls.
+/// Layout transitions, aliasing barriers, pipeline syncs and every barrier
+/// of the layer's own (copies, uploads, residency, upscalers, ray-tracing
+/// builds, present) stay. Counts on the `barriers:` line. Read once.
+#[inline]
+pub(crate) fn barrier_drop() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let value = std::env::var(BARRIER_DROP).ok();
+        let level = barrier_drop_of(value.as_deref());
+        let what = match level {
+            0 => "nothing",
+            1 => "title buffer barriers (global on the host) except indirect-ordering, copy/resolve and ray-tracing ones",
+            _ => "title buffer barriers (as title-buffer), title texture barriers without a layout change, title legacy UAV barriers",
+        };
+        tracing::info!(
+            level,
+            value = value.as_deref().unwrap_or(""),
+            "perf: DIAGNOSTIC barrier drop, wrong rendering expected: drops {what}; layout transitions, aliasing,              pipeline syncs and the layer's own barriers stay ({BARRIER_DROP})"
+        );
+        level
+    })
+}
+
+/// [`barrier_drop`]'s level for a value.
+fn barrier_drop_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "buffer" | "title-buffer") => 1,
+        Some("2" | "all" | "title-all") => 2,
+        _ => 0,
+    }
 }
 
 const BARRIER_CENSUS: &str = "VODKA_BARRIER_CENSUS";

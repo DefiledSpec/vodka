@@ -90,7 +90,17 @@ pub(crate) const GRAPHICS_COPY_SENDS: usize = 36;
 /// Waits a host queue was given for the copy queue
 /// (`crate::host::Host::behind_copies`), with the switch or without.
 pub(crate) const COPY_QUEUE_WAITS: usize = 37;
-pub(crate) const COUNTERS: usize = 38;
+/// `VODKA_BARRIER_DROP` (`crate::perf_flags::barrier_drop`): title buffer
+/// entries dropped; kept as ordering indirect arguments, as copy or
+/// resolve, as ray tracing; title texture entries dropped; legacy UAV
+/// barriers dropped.
+pub(crate) const DROP_BUFFER: usize = 38;
+pub(crate) const DROP_KEPT_INDIRECT: usize = 39;
+pub(crate) const DROP_KEPT_COPY: usize = 40;
+pub(crate) const DROP_KEPT_RT: usize = 41;
+pub(crate) const DROP_TEXTURE: usize = 42;
+pub(crate) const DROP_LEGACY_UAV: usize = 43;
+pub(crate) const COUNTERS: usize = 44;
 
 static TOTAL: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -276,7 +286,22 @@ pub(crate) fn line(frames: f64) {
     *since = Some((now, 0.0));
     drop(since);
     let counts: [u64; COUNTERS] = std::array::from_fn(|i| TOTAL[i].swap(0, Relaxed));
-    tracing::info!("{}", text(&counts, secs, counted));
+    if crate::perf_flags::barrier_drop() == 0 {
+        tracing::info!("{}", text(&counts, secs, counted));
+    } else {
+        let f = |i: usize| if counted > 0.0 { counts[i] as f64 / counted } else { 0.0 };
+        tracing::info!(
+            "{} | barrier_drop level={} dropped_buffer={:.1} kept_indirect={:.1} kept_copy={:.1} kept_rt={:.1}              dropped_texture={:.1} dropped_legacy_uav={:.1}",
+            text(&counts, secs, counted),
+            crate::perf_flags::barrier_drop(),
+            f(DROP_BUFFER),
+            f(DROP_KEPT_INDIRECT),
+            f(DROP_KEPT_COPY),
+            f(DROP_KEPT_RT),
+            f(DROP_TEXTURE),
+            f(DROP_LEGACY_UAV),
+        );
+    }
     super::gputime::line(secs, counted);
     super::census::line(secs, counted, if counted > 0.0 { counts[CALLS] as f64 / counted } else { 0.0 });
 }

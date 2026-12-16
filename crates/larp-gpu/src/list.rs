@@ -1135,6 +1135,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
+            // `VODKA_BARRIER_DROP=title-all` (diagnostic): the title's
+            // unordered access barriers are not recorded.
+            if crate::perf_flags::barrier_drop() >= 2 {
+                let before = host.len();
+                host.retain(|b| b.kind != 2);
+                use crate::barriers::totals;
+                totals::add([(totals::DROP_LEGACY_UAV, (before - host.len()) as u64)]);
+            }
             {
                 use crate::barriers::totals;
                 totals::add([

@@ -838,9 +838,13 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
                     read.seen_groups[0] += 1;
                     read.seen_entries[0] += group.count;
+                    let drop = crate::perf_flags::barrier_drop() != 0;
                     for r in records {
                         read.asked_all += u32::from((r.sync[0] | r.sync[1]) & SYNC_ALL != 0);
                         let g = Global { sync: r.sync, access: r.access };
+                        if drop && drop_buffer_entry(g) {
+                            continue;
+                        }
                         #[cfg(feature = "diagnostics")]
                         read.entries.push((g, Some(r.resource)));
                         read.take(g);
@@ -1120,6 +1124,47 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
         }
     }
     kept.truncate(write);
+}
+
+/// `VODKA_BARRIER_DROP` (diagnostic): whether a title buffer entry `g` is
+/// left out, counted either way ([`totals`]). Kept: values outside the
+/// title's mappings (made `FULL`), entries `Read::take` drops anyway
+/// (sync NONE), those ordering indirect arguments after them
+/// ([`Global::orders_indirect`]), copy or resolve sync or access, and
+/// ray-tracing sync or access.
+fn drop_buffer_entry(g: Global) -> bool {
+    const SYNC_RT: u32 = 0x100 | 0x4000 | 0x80_0000 | 0x100_0000;
+    const ACCESS_RT: u32 = 0x4000 | 0x8000;
+    const ACCESS_COPY: u32 = ACCESS_COPY_DEST | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_DEST | ACCESS_RESOLVE_SOURCE;
+    if !g.known() || g.sync.contains(&SYNC_NONE) {
+        return false;
+    }
+    let sync = g.sync[0] | g.sync[1];
+    let access = g.access.iter().filter(|&&a| a != ACCESS_NO_ACCESS).fold(0, |all, a| all | a);
+    let kept = if g.orders_indirect() {
+        totals::DROP_KEPT_INDIRECT
+    } else if sync & (SYNC_COPY | SYNC_RESOLVE) != 0 || access & ACCESS_COPY != 0 {
+        totals::DROP_KEPT_COPY
+    } else if sync & SYNC_RT != 0 || access & ACCESS_RT != 0 {
+        totals::DROP_KEPT_RT
+    } else {
+        totals::add([(totals::DROP_BUFFER, 1)]);
+        return true;
+    };
+    totals::add([(kept, 1)]);
+    false
+}
+
+/// `VODKA_BARRIER_DROP=title-all` (diagnostic): whether a title texture
+/// barrier as the host has it is left out: it changes no layout, discards
+/// nothing, is no split half, and has no copy or resolve sync or access.
+fn drop_texture_entry(t: &Texture) -> bool {
+    const ACCESS_COPY: u32 = ACCESS_COPY_DEST | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_DEST | ACCESS_RESOLVE_SOURCE;
+    t.layout[0] == t.layout[1]
+        && !t.ordering_boundary()
+        && !t.discards_contents()
+        && (t.sync[0] | t.sync[1]) & (SYNC_COPY | SYNC_RESOLVE) == 0
+        && t.access.iter().all(|&a| a == ACCESS_NO_ACCESS || a & ACCESS_COPY == 0)
 }
 
 impl Read {
@@ -2113,6 +2158,18 @@ fn groups_on(list: &HostList, count: u32, groups: *const u8, title_call: bool) -
         for (at, texture, says) in read.statements() {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
             invalidates_twin |= texture.discards_contents();
+        }
+        // `VODKA_BARRIER_DROP=title-all` (diagnostic): the title's texture
+        // entries that change no layout are not recorded (the list was told
+        // their layouts above). Not with depth twins.
+        if title_call
+            && crate::perf_flags::barrier_drop() >= 2
+            && read.twins.is_empty()
+            && read.twin_waits.is_empty()
+        {
+            let before = read.textures.len();
+            read.textures.retain(|t| !drop_texture_entry(t));
+            totals::add([(totals::DROP_TEXTURE, (before - read.textures.len()) as u64)]);
         }
         if invalidates_twin {
             list.invalidate_twin_contents();
