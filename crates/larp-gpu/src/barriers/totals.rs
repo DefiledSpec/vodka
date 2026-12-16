@@ -77,7 +77,20 @@ pub(crate) const LEGACY_ENTRIES: usize = 30;
 /// buffers' shader writes) and their barriers.
 pub(crate) const LEGACY_HOST_CALLS: usize = 31;
 pub(crate) const LEGACY_HOST_ENTRIES: usize = 32;
-pub(crate) const COUNTERS: usize = 33;
+// The default-off switches' work (`crate::perf_flags`).
+/// `VODKA_COPY_RUNS` (`super::runs`): waits around copies on the card not
+/// made (each would have been a `Barrier` call of its own); runs ended (one
+/// wait each); of those, ended early by a copy whose ranges met the run's.
+pub(crate) const RUN_SKIPPED: usize = 33;
+pub(crate) const RUN_ENDED: usize = 34;
+pub(crate) const RUN_ENDED_MET: usize = 35;
+/// `VODKA_COPIES_ON_GRAPHICS`: copy-queue sends made on the graphics queue
+/// (`crate::host::Host::copy_send`).
+pub(crate) const GRAPHICS_COPY_SENDS: usize = 36;
+/// Waits a host queue was given for the copy queue
+/// (`crate::host::Host::behind_copies`), with the switch or without.
+pub(crate) const COPY_QUEUE_WAITS: usize = 37;
+pub(crate) const COUNTERS: usize = 38;
 
 static TOTAL: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -194,7 +207,9 @@ pub(crate) fn text(counts: &[u64; COUNTERS], secs: f64, frames: f64) -> String {
          (buffer={:.1} texture={:.1} other={:.1}) entries={:.1} (buffer={:.1} texture={:.1}) asked_all={:.1} \
          passed_global={:.1} passed_texture={:.1} dropped={:.1} no_host_texture={:.1} | from pipeline_syncs={:.1} \
          legacy_transitions={:.1} host_waits={:.1} host_transitions={:.1} widened_refused={:.1} widened_indirect={:.1} \
-         | legacy ResourceBarrier calls={:.1} entries={:.1} host_calls={:.1} host_entries={:.1}",
+         | legacy ResourceBarrier calls={:.1} entries={:.1} host_calls={:.1} host_entries={:.1} \
+         | copy_runs waits_skipped={:.1} runs_ended={:.1} ended_by_overlap={:.1} | copies_on_graphics sends={:.1} \
+         | copy_queue_waits={:.1}",
         f(CALLS),
         f(DRAIN_CALLS),
         sum(&[GROUPS_GLOBAL, GROUPS_TEXTURE, GROUPS_BUFFER]),
@@ -232,6 +247,11 @@ pub(crate) fn text(counts: &[u64; COUNTERS], secs: f64, frames: f64) -> String {
         f(LEGACY_ENTRIES),
         f(LEGACY_HOST_CALLS),
         f(LEGACY_HOST_ENTRIES),
+        f(RUN_SKIPPED),
+        f(RUN_ENDED),
+        f(RUN_ENDED_MET),
+        f(GRAPHICS_COPY_SENDS),
+        f(COPY_QUEUE_WAITS),
     )
 }
 
@@ -257,6 +277,7 @@ pub(crate) fn line(frames: f64) {
     drop(since);
     let counts: [u64; COUNTERS] = std::array::from_fn(|i| TOTAL[i].swap(0, Relaxed));
     tracing::info!("{}", text(&counts, secs, counted));
+    super::gputime::line(secs, counted);
 }
 
 #[cfg(test)]
@@ -278,7 +299,9 @@ mod tests {
              (buffer=14.0 texture=15.0 other=16.0) entries=35.0 (buffer=17.0 texture=18.0) asked_all=19.0 \
              passed_global=20.0 passed_texture=21.0 dropped=22.0 no_host_texture=23.0 | from pipeline_syncs=26.0 \
              legacy_transitions=27.0 host_waits=28.0 host_transitions=29.0 widened_refused=25.0 widened_indirect=24.0 \
-             | legacy ResourceBarrier calls=30.0 entries=31.0 host_calls=32.0 host_entries=33.0"
+             | legacy ResourceBarrier calls=30.0 entries=31.0 host_calls=32.0 host_entries=33.0 \
+             | copy_runs waits_skipped=34.0 runs_ended=35.0 ended_by_overlap=36.0 | copies_on_graphics sends=37.0 \
+             | copy_queue_waits=38.0"
         );
     }
 

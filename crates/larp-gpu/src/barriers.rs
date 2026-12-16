@@ -91,6 +91,8 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+pub(crate) mod gputime;
+pub(crate) mod runs;
 pub(crate) mod totals;
 
 // D3D12_BARRIER_SYNC bits.
@@ -1433,15 +1435,18 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
 }
 
 fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+    list.end_copy_run();
     totals::host_call([0, 0, 1], std::iter::empty(), std::iter::empty(), barriers.iter().map(|b| b.sync));
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
         Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr().cast() },
     };
+    let timed = gputime::begin(list, gputime::kind_of_syncs(barriers.iter().map(|b| b.sync)));
     // SAFETY: Buffer matches D3D12_BUFFER_BARRIER. Callers hold the
     // resources and the slice through this call on an open list.
     unsafe { list.list7.Barrier(&[group]) };
+    gputime::finish(list, timed);
 }
 
 fn card_copy_barriers_before(
@@ -1531,16 +1536,31 @@ fn card_copy_barriers_after(
 /// compute UAV write or enhanced `ALL_SHADING` barrier. Leaving
 /// `indirect_epoch` and `synced_twin` untouched preserves cached snapshots and
 /// depth-twin sync proofs across private slab copies.
+///
+/// `src` and `dst`: the buffers with the offset and length of the bytes the
+/// copy reads and writes. With `VODKA_COPY_RUNS` the copy joins or opens a
+/// run of copies on the card instead ([`runs::before`]).
 pub(crate) fn card_copy_before(
     list: &HostList,
-    src: Option<&ID3D12Resource>,
-    dst: &ID3D12Resource,
+    src: Option<(&ID3D12Resource, u64, u64)>,
+    dst: (&ID3D12Resource, u64, u64),
     dst_was_readable: bool,
 ) {
+    if runs::on(list) {
+        let written = runs::Range::written(dst.0, dst.1, dst.2);
+        let had = src.is_some() || dst_was_readable;
+        match src {
+            Some((src, at, len)) => {
+                runs::before(list, runs::Kind::Card, true, &[written, runs::Range::read(src, at, len)], had);
+            }
+            None => runs::before(list, runs::Kind::Card, false, &[written], had),
+        }
+        return;
+    }
     let (barriers, count) = card_copy_barriers_before(
         list.compute,
-        src.map(Interface::as_raw),
-        dst.as_raw(),
+        src.map(|(src, ..)| src.as_raw()),
+        dst.0.as_raw(),
         dst_was_readable,
     );
     if count > 0 {
@@ -1557,6 +1577,10 @@ pub(crate) fn card_copy_after(
     src: Option<&ID3D12Resource>,
     dst: &ID3D12Resource,
 ) {
+    if runs::on(list) {
+        runs::after(list, true);
+        return;
+    }
     let (barriers, count) = card_copy_barriers_after(
         list.compute,
         src.map(Interface::as_raw),
@@ -1593,6 +1617,31 @@ fn copy_scope(
         Some(dst) => ([read, barrier(dst, ACCESS_COPY_DEST)], 2),
         None => ([read, read], 1),
     })
+}
+
+/// The wait `phase` ([`Wait::CopyBefore`] or [`Wait::CopyAfter`]) of a
+/// title copy on the card of `len` bytes from `at` in `src` to `into` in
+/// `dst` (`crate::list` `copy_owned`): with `VODKA_COPY_RUNS`, through the
+/// list's run of copies ([`runs`]) where the two buffers differ; else
+/// [`wait_for_copy`].
+pub(crate) fn copy_on_card(
+    list: &HostList,
+    phase: Wait,
+    (src, at): (&ID3D12Resource, u64),
+    (dst, into): (&ID3D12Resource, u64),
+    len: u64,
+) {
+    if runs::on(list) && src.as_raw() != dst.as_raw() && matches!(phase, Wait::CopyBefore | Wait::CopyAfter) {
+        if phase == Wait::CopyBefore {
+            let ranges = [runs::Range::read(src, at, len), runs::Range::written(dst, into, len)];
+            runs::before(list, runs::Kind::Title, true, &ranges, true);
+        } else {
+            runs::after(list, true);
+        }
+        list.bump_indirect_epoch();
+        return;
+    }
+    wait_for_copy(list, phase, src, Some(dst));
 }
 
 pub(crate) fn wait_for_copy(list: &HostList, phase: Wait, src: &ID3D12Resource, dst: Option<&ID3D12Resource>) {
@@ -1635,7 +1684,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     let global = wait.global();
     let global = if list.compute { sanitize_compute_global(&global) } else { global };
     totals::add([(totals::HOST_WAITS, 1)]);
-    record(&list.list7, &[global], &[]);
+    record_on(list, &[global], &[]);
 }
 
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
@@ -1840,6 +1889,22 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+/// [`record`] into host list `list`, behind the end of its run of copies on
+/// the card if one is open ([`runs::end`]), timed with `VODKA_GPU_TIMING`
+/// ([`gputime`]).
+pub(crate) fn record_on(list: &HostList, globals: &[Global], textures: &[Texture]) {
+    list.end_copy_run();
+    record_timed(list, globals, textures);
+}
+
+/// [`record`] into host list `list`, timed with `VODKA_GPU_TIMING`
+/// ([`gputime`]); a run of copies left as it is (the runs' own waits).
+fn record_timed(list: &HostList, globals: &[Global], textures: &[Texture]) {
+    let timed = gputime::begin(list, gputime::kind(globals, textures));
+    record(&list.list7, globals, textures);
+    gputime::finish(list, timed);
+}
+
 /// Finalized barriers from one or more consecutive title calls.
 #[derive(Clone, Default)]
 pub(crate) struct Batch {
@@ -1932,6 +1997,13 @@ impl Batch {
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
         if !self.is_empty() {
             record(list, &self.globals, &self.textures);
+        }
+    }
+
+    /// [`Batch::record`] into host list `list` ([`record_on`]).
+    pub(crate) fn record_on(&self, list: &HostList) {
+        if !self.is_empty() {
+            record_on(list, &self.globals, &self.textures);
         }
     }
 }
@@ -2059,7 +2131,7 @@ fn groups_on(list: &HostList, count: u32, groups: *const u8, title_call: bool) -
             if read.twins.is_empty() && coalesce_list_barriers() {
                 list.queue_barriers(&read.kept, &read.textures);
             } else {
-                record(&list.list7, &read.kept, &read.textures);
+                record_on(list, &read.kept, &read.textures);
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -2111,7 +2183,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     if coalesce_list_barriers() {
         list.queue_barriers(&[FULL], &[]);
     } else {
-        record(&list.list7, &[FULL], &[]);
+        record_on(list, &[FULL], &[]);
     }
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
