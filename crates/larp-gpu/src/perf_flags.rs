@@ -94,6 +94,9 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     PRESENT_GATE_WAIT,
     RT_FULL_BARRIERS,
     PROMOTED_RECHECK,
+    AHEAD_SPLIT,
+    EARLY_PRELUDE,
+    EARLY_MIPS,
 ];
 
 const COPY_RUNS: &str = "VODKA_COPY_RUNS";
@@ -372,6 +375,62 @@ pub(crate) fn heap_pass_nowait() -> bool {
 fn opt_in(value: Option<&str>) -> bool {
     value.map(str::trim).is_some_and(|v| {
         v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+const AHEAD_SPLIT: &str = "VODKA_AHEAD_SPLIT";
+
+/// `VODKA_AHEAD_SPLIT=1` (default off): with `LARP_SUBMIT_AHEAD=1`, a large
+/// title submission is split as `LARP_SEND_AS_PREPARED` splits it on the
+/// path without submit-ahead (`crate::host::sendprep::execute_detached`):
+/// each group goes to the queue once prepared, so the GPU runs the first
+/// while `larp-submit-ahead` prepares the rest. The cuts are planned on
+/// `larp-submit-ahead` under the submission lock, over the lists the title
+/// thread detached, with the same checks; any doubt sends the submission
+/// whole. Needs `LARP_SEND_AS_PREPARED` live (its default). Read once.
+#[inline]
+pub(crate) fn ahead_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(AHEAD_SPLIT).ok().as_deref());
+        tracing::info!(on, "perf: submit-ahead submissions sent group by group as prepared ({AHEAD_SPLIT})");
+        on
+    })
+}
+
+const EARLY_PRELUDE: &str = "VODKA_EARLY_PRELUDE";
+
+/// `VODKA_EARLY_PRELUDE=1` (default off): the layer's lists a submission
+/// sends ahead of its title lists (uploads into texture objects, the fed
+/// heap's first drain, taken buffers' bytes), which `LARP_COALESCE_SENDS`
+/// holds for the submission's one `ExecuteCommandLists`, go to the graphics
+/// queue before the title lists' preparation starts, as they already do
+/// when that preparation has to wait for flights (`Host::flush_prelude_sends`).
+/// What is made later in the preparation is still held as before. Read once.
+#[inline]
+pub(crate) fn early_prelude() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(EARLY_PRELUDE).ok().as_deref());
+        tracing::info!(on, "perf: layer lists ahead of a submission sent before its preparation ({EARLY_PRELUDE})");
+        on
+    })
+}
+
+const EARLY_MIPS: &str = "VODKA_EARLY_MIPS";
+
+/// `VODKA_EARLY_MIPS=1` (default off): the mip handles' copies queued so far
+/// (`crate::mips`) are recorded and sent before the title lists'
+/// preparation, behind the alias pool's tile mappings, instead of after it
+/// at the texture send; what is queued during the preparation goes at the
+/// texture send as before. Implies `VODKA_EARLY_PRELUDE`'s send. Read once.
+#[inline]
+pub(crate) fn early_mips() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(EARLY_MIPS).ok().as_deref());
+        tracing::info!(on, "perf: mip handles' copies sent before a submission's preparation ({EARLY_MIPS})");
+        on
     })
 }
 

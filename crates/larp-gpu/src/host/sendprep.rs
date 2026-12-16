@@ -123,7 +123,12 @@ const ORDER_BAD: usize = 19;
 const DEP_UNSENT: usize = 20;
 /// Otherwise splittable calls kept whole for a texture readback.
 const CUT_READBACK: usize = 21;
-const N: usize = 22;
+/// `VODKA_AHEAD_SPLIT`: submit-ahead calls looked at, split, and sent whole
+/// because the detached lists did not match the title lists' shape.
+const AHEAD_CALLS: usize = 22;
+const AHEAD_SPLITS: usize = 23;
+const AHEAD_UNSHAPED: usize = 24;
+const N: usize = 25;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -340,10 +345,15 @@ impl PlanScratch {
 /// submissions (~85%+ of calls) skip `FastSet`, `line()` locking/cloning,
 /// and per-list `Summary` heap allocations completely.
 fn quick_weight(lists: &[This], threshold: u64) -> u64 {
+    quick_weight_hosts(lists.iter().flat_map(|&l| crate::list::host_lists_of(l)), threshold)
+}
+
+/// [`quick_weight`] over host lists.
+fn quick_weight_hosts<'a>(hosts: impl IntoIterator<Item = &'a super::HostList>, threshold: u64) -> u64 {
     use super::Step;
     let mut total = 0u64;
-    for &l in lists {
-        for h in crate::list::host_lists_of(l) {
+    {
+        for h in hosts {
             let d = h.deferred();
             total += 1 + d.copies.len() as u64;
             if total >= threshold {
@@ -394,6 +404,20 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
         };
     }
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+    let syncs: Vec<bool> = lists.iter().map(|&l| crate::list::has_setup_sync(l)).collect();
+    plan_hosts(&hosts, &syncs, threshold, written, by_copy)
+}
+
+/// [`plan_in`]'s planning over each title list's host lists (`hosts`) and
+/// whether it has a setup sync (`syncs`). Called with the submission lock
+/// held: the flights' writes are read here.
+fn plan_hosts(
+    hosts: &[Vec<&super::HostList>],
+    syncs: &[bool],
+    threshold: u64,
+    written: &mut Vec<(usize, usize)>,
+    by_copy: &mut Vec<(usize, usize, usize)>,
+) -> Plan {
     let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
     {
         let line = super::line();
@@ -401,11 +425,11 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
         by_copy.extend_from_slice(&line.by_copy);
     }
     let mut textures = TextureWrites::new();
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
+    let sums: Vec<Summary> = hosts.iter().zip(syncs).map(|(hosts, &sync)| {
         let mut summary = summary(hosts, Some((written, by_copy)), &mut textures);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
-        summary.run |= crate::list::has_setup_sync(list);
+        summary.run |= sync;
         summary
     }).collect();
     // Check at the last planning step under host.submitted, after releasing
@@ -628,6 +652,120 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     true
 }
 
+/// `VODKA_AHEAD_SPLIT` (`crate::perf_flags::ahead_split`): [`execute`] for
+/// a submission `larp-submit-ahead` sends, whose lists the title thread has
+/// already detached (`crate::queue::Ahead`). `shape` is, per title list in
+/// order, its host lists' count and whether it has a setup sync, read on
+/// the title thread before the detach. The cuts are planned here, under the
+/// submission lock, with the flights in the air as they are now, exactly as
+/// [`execute`] plans them; the groups follow under the same lock. A shape
+/// that does not match what was detached (a list named twice, a list with
+/// no host side) and every planning fallback send the submission whole.
+pub(crate) fn execute_detached(
+    host: &super::Host,
+    taken: Vec<crate::list::Detached>,
+    order: Vec<usize>,
+    shape: &[(usize, bool)],
+    queue: usize,
+) {
+    if mode() != LIVE {
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
+    line_due();
+    add(CALLS, 1);
+    add(AHEAD_CALLS, 1);
+    let n = taken.len();
+    let matched = shape.iter().map(|&(c, _)| c).sum::<usize>() == n
+        && order.len() == n
+        && order.iter().enumerate().all(|(i, &o)| i == o);
+    if !matched {
+        add(AHEAD_UNSHAPED, 1);
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
+    if shape.len() < 2 {
+        add(SMALL, 1);
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
+    let threshold = min_weight();
+    if quick_weight_hosts(taken.iter().map(crate::list::Detached::host), threshold) < threshold {
+        add(SMALL, 1);
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
+    let planning = Instant::now();
+    let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+    let plan = {
+        let mut hosts: Vec<Vec<&super::HostList>> = Vec::with_capacity(shape.len());
+        let mut at = 0;
+        for &(count, _) in shape {
+            hosts.push(taken[at..at + count].iter().map(crate::list::Detached::host).collect());
+            at += count;
+        }
+        let syncs: Vec<bool> = shape.iter().map(|&(_, sync)| sync).collect();
+        thread_local! {
+            static SCRATCH: RefCell<PlanScratch> = RefCell::new(PlanScratch::default());
+        }
+        let mut scratch = SCRATCH.take();
+        let plan = plan_hosts(&hosts, &syncs, threshold, &mut scratch.written, &mut scratch.by_copy);
+        scratch.clear();
+        SCRATCH.set(scratch);
+        plan
+    };
+    add(PLAN_US, planning.elapsed().as_micros() as u64);
+    let bounds = match plan.cuts {
+        // Whole, under the lock taken for the plan.
+        Cuts::Fallback | Cuts::Whole => {
+            drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+            return;
+        }
+        Cuts::Split(bounds) => bounds,
+    };
+    let groups = bounds.len() - 1;
+    let _clear = Clear;
+    CALL.with(|c| {
+        *c.borrow_mut() = Some(Call {
+            mode: LIVE,
+            #[cfg(feature = "diagnostics")]
+            bounds: bounds.clone(),
+            #[cfg(feature = "diagnostics")]
+            summaries: plan.summaries,
+            run_ends: Vec::new(),
+            group: 0,
+            last_sent: None,
+            sends: Vec::new(),
+            begun: None,
+            prepared: Vec::new(),
+        })
+    });
+    let mut rest = taken.into_iter();
+    for g in 0..groups {
+        CALL.with(|c| {
+            if let Some(call) = c.borrow_mut().as_mut() {
+                call.group = g;
+            }
+        });
+        let count: usize = plan.hosts[bounds[g]..bounds[g + 1]].iter().sum();
+        let group: Vec<crate::list::Detached> = rest.by_ref().take(count).collect();
+        let order: Vec<usize> = (0..group.len()).collect();
+        submitted = host.execute_late_group(group, order, queue, [0; 2], submitted);
+    }
+    debug_assert!(rest.next().is_none());
+    drop(submitted);
+    let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
+    add(GROUPS, sends.len() as u64);
+    if sends.len() > 1 {
+        add(SPLIT, 1);
+        add(AHEAD_SPLITS, 1);
+        add(EARLY, (sends.len() - 1) as u64);
+        let last = sends[sends.len() - 1];
+        let advance: u64 = sends[..sends.len() - 1].iter().map(|&t| last.duration_since(t).as_micros() as u64).sum();
+        add(ADVANCE_US, advance);
+    }
+}
+
 /// `Host::submit`, on entry.
 pub(super) fn begin() {
     if mode() == OFF {
@@ -787,7 +925,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
          outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
          later_groups_waited_for_flights={} unmatched={}; cut-offs: named_twice={} run={} title_write={} read_refresh={} \
          read_fill={} read_host={} read_copy={} targets_missed={} readback={}; must be zero: order_violations={} \
-         sent_with_unsent_dependency={}",
+         sent_with_unsent_dependency={}; submit-ahead (VODKA_AHEAD_SPLIT): calls={} split_calls={} sent_whole_unshaped={}",
         name(mode()),
         d[CALLS],
         d[SPLIT],
@@ -815,6 +953,9 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[CUT_READBACK],
         d[ORDER_BAD],
         d[DEP_UNSENT],
+        d[AHEAD_CALLS],
+        d[AHEAD_SPLITS],
+        d[AHEAD_UNSHAPED],
     );
 }
 

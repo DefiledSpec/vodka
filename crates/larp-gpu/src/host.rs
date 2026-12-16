@@ -8057,6 +8057,22 @@ fn mip_texture_slot<T>(
     }
 }
 
+/// `VODKA_EARLY_PRELUDE` / `VODKA_EARLY_MIPS`: early sends of held layer
+/// lists (before a submission's preparation), the lists in them, and the
+/// mip handles' copies among them. Shown by [`early_sends_line`].
+static EARLY_SENDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The early sends' line, with the frame line, when either switch is on.
+fn early_sends_line(frames: f64) {
+    if !(crate::perf_flags::early_prelude() || crate::perf_flags::early_mips()) || frames <= 0.0 {
+        return;
+    }
+    let [sends, lists, mips] = std::array::from_fn(|i| EARLY_SENDS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "early sends (VODKA_EARLY_PRELUDE / VODKA_EARLY_MIPS), a frame: {sends:.1} sends of held layer lists before          a submission's preparation, {lists:.1} lists, {mips:.1} of them with the mip handles' copies"
+    );
+}
+
 /// Closed helper command lists built during a `GRAPHICS` submission that will
 /// be prepended into its `ExecuteCommandLists` call to avoid separate
 /// `ExecuteCommandLists` (`vkQueueSubmit`) round-trips.
@@ -11778,6 +11794,29 @@ impl Host {
             }
             copy_batch.flush(self, this_submission);
             self.signal_copies();
+            // `VODKA_EARLY_MIPS` / `VODKA_EARLY_PRELUDE`: the layer's lists
+            // made so far go to the graphics queue now, ahead of this
+            // submission's lists as when held, instead of waiting for its
+            // whole preparation (`flush_prelude_sends`, as before a settle).
+            if let Some(prelude) = prelude_sends.as_mut() {
+                let mips = crate::perf_flags::early_mips();
+                if mips {
+                    crate::submitzones::to(crate::submitzones::Place::TextureSend);
+                    // Tile mappings of new alias-pool members first, as at
+                    // the texture send.
+                    crate::poolheap::send(self);
+                    let before = prelude.lists.len();
+                    self.mips_send(this_submission, Some(&mut *prelude));
+                    if prelude.lists.len() > before {
+                        EARLY_SENDS[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if (mips || crate::perf_flags::early_prelude()) && !prelude.is_empty() {
+                    EARLY_SENDS[0].fetch_add(1, Ordering::Relaxed);
+                    EARLY_SENDS[1].fetch_add(prelude.lists.len() as u64, Ordering::Relaxed);
+                    self.flush_prelude_sends(prelude);
+                }
+            }
         }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
@@ -16375,6 +16414,7 @@ impl Meter {
             self.logged = std::time::Instant::now();
             self.intervals_line();
             crate::submitahead::line(frames);
+            early_sends_line(frames);
             crate::reflex::line();
             crate::draw::heap_pass_line();
             crate::rt::build_line();

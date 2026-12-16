@@ -345,6 +345,9 @@ pub(crate) struct Ahead {
     head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
     tail: crate::list::Parts,
     lists: usize,
+    /// `VODKA_AHEAD_SPLIT`: per title list of the head, its host lists'
+    /// count and whether it has a setup sync, read before the detach.
+    shape: Vec<(usize, bool)>,
 }
 
 // SAFETY: detached host command lists are Send, and the queue stays live until `release`,
@@ -354,6 +357,16 @@ unsafe impl Send for Ahead {}
 impl Ahead {
     fn take(this: This, lists: &[This]) -> Ahead {
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
+        // Read on the title's thread, where its lists are still its own
+        // (as `crate::host::sendprep::execute` reads them before detaching).
+        let shape = if cut > 1 && crate::perf_flags::ahead_split() {
+            lists[..cut]
+                .iter()
+                .map(|&l| (crate::list::host_lists_of(l).len(), crate::list::has_setup_sync(l)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
         // `VODKA_GPU_PROFILE`: the host lists' names (`crate::gpuprofile`).
@@ -373,6 +386,7 @@ impl Ahead {
             head,
             tail,
             lists: lists.len(),
+            shape,
         }
     }
 
@@ -391,7 +405,12 @@ impl Ahead {
             (Vec::new(), self.head)
         };
         for (taken, order) in now {
-            host.execute_late(taken, order, self.to, [0; 2]);
+            if self.shape.is_empty() {
+                host.execute_late(taken, order, self.to, [0; 2]);
+            } else {
+                // `VODKA_AHEAD_SPLIT`: planned here, under the submission lock.
+                crate::host::sendprep::execute_detached(host, taken, order, &self.shape, self.to);
+            }
         }
         let mut pushed = false;
         {
