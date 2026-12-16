@@ -1513,6 +1513,9 @@ struct PromotedStageCache {
     epoch: PromotedStageEpoch,
     generation: u32,
     sets: Option<Box<[PromotedStageSet]>>,
+    /// `VODKA_BIND_CACHE` (`crate::bindcache`): the same bindings found by their
+    /// records. Ends where this cache is invalidated, not at a table's fill.
+    by_records: crate::bindcache::Cache<PromotedStageArg>,
 }
 
 #[derive(Clone, Default)]
@@ -1611,6 +1614,249 @@ fn persistent_tables_unchanged(tables: &[PromotedTableSnapshot]) -> bool {
         .all(|snap| !snap.persistent || crate::tablefill::writes(snap.persistent_idx) == snap.version)
 }
 
+/// A stage's promoted bindings found by their records (`crate::bindcache`).
+#[derive(Clone, Copy)]
+struct RecordsReplay {
+    shifts: u32,
+    srv_table_len: u8,
+    total_len: u8,
+    args: [PromotedStageArg; PROMOTED_STAGE_MAX_ARGS],
+}
+
+/// What a bind's look-up by records found (`State::bind_cache_probe`).
+#[derive(Default)]
+struct BoundByRecords {
+    /// Found: what to bind.
+    hit: Option<RecordsReplay>,
+    /// Looked up and to be resolved: what is resolved is kept
+    /// (`State::bind_cache_finish`) under the cache's probe.
+    probed: bool,
+    /// The lookup and resolution are timed.
+    timed: bool,
+    /// The counts the resolution must end under to be kept.
+    texture_writes: u64,
+    stage_moved: u64,
+    /// Verify: what was found, compared with the fresh resolution.
+    #[cfg(feature = "diagnostics")]
+    expected: Option<RecordsReplay>,
+}
+
+/// Where a stage is bound, for its look-up by records.
+struct BindCacheAt {
+    stage_ptr: usize,
+    pso_raw: usize,
+    refresh_key: (u64, u64),
+    indirect_epoch: u64,
+    stage_seq: u64,
+    live_serial: u64,
+    heap_key: usize,
+}
+
+/// The records a stage's promoted bindings are resolved from, in the order they are
+/// resolved, into `guards`; false if one may not be read as the resolution reads it
+/// (no table at its root slot, an entry past the heap's end, too many).
+fn promoted_records(
+    stage: &crate::pipeline::host::Stage,
+    roots: &[Root],
+    heap: Option<&crate::descriptor::Heap>,
+    guards: &mut Vec<[u64; 4]>,
+) -> bool {
+    guards.clear();
+    let mut read = |table_slot: u8, entry: u32| -> bool {
+        let Some(&Root::Table(table)) = roots.get(usize::from(table_slot)) else {
+            return false;
+        };
+        if heap.is_some_and(|heap| entry >= entries_in(heap, table)) || guards.len() >= crate::bindcache::MAX_GUARDS {
+            return false;
+        }
+        guards.push(crate::descriptor::record_words(table.wrapping_add(u64::from(entry) * 32)));
+        true
+    };
+    stage.promoted_srvs.iter().all(|&(_, table_slot, entry, _, _)| read(table_slot, entry))
+        && (!stage.promoted.views
+            || (stage.promoted_table_srvs.iter().all(|&(_, table_slot, entry, _, _)| read(table_slot, entry))
+                && stage
+                    .promoted_bundle
+                    .as_ref()
+                    .is_none_or(|b| b.entries.iter().all(|&(_, _, table_slot, entry, _)| read(table_slot, entry)))))
+        && stage.promoted_cbvs.iter().all(|&(table_slot, entry, _)| read(table_slot, entry))
+}
+
+impl State {
+    /// `VODKA_BIND_CACHE`: looks up the promoted bindings of `stage` by the records
+    /// they are resolved from (`crate::bindcache`).
+    fn bind_cache_probe(
+        &mut self,
+        list: &HostList,
+        stage: &crate::pipeline::host::Stage,
+        compute: bool,
+        heap: Option<&crate::descriptor::Heap>,
+        at: BindCacheAt,
+    ) -> BoundByRecords {
+        use crate::bindcache::{N, add};
+        let timer = crate::bindcache::sample().then(std::time::Instant::now);
+        let texture_writes = list.texture_writes();
+        // Resolving an earlier stage can move a staged view: sampled just before.
+        let stage_moved = crate::descriptor::stage::moved();
+        let cache = &mut self.promoted_stage_cache.by_records;
+        cache.sync(crate::bindcache::Epoch {
+            list_id: at.refresh_key.0,
+            refresh_epoch: at.refresh_key.1,
+            stage_seq: at.stage_seq,
+            stage_moved,
+            texture_writes,
+            objects_emptied: self.seen.objects_emptied,
+            live_serial: at.live_serial,
+            heap_key: at.heap_key,
+        });
+        let roots = if compute { &self.compute } else { &self.graphics };
+        let Some((tables, table_count)) =
+            collect_promoted_table_slots(stage, roots, &self.table_slots[usize::from(compute)])
+        else {
+            add(N::Uncacheable, 1);
+            return BoundByRecords::default();
+        };
+        let probe = &mut cache.probe;
+        probe.stage_ptr = at.stage_ptr;
+        probe.pso_raw = at.pso_raw;
+        probe.compute = compute;
+        probe.indirect_epoch = at.indirect_epoch;
+        probe.table_count = table_count;
+        for (key, t) in probe.tables.iter_mut().zip(&tables[..usize::from(table_count)]) {
+            // A transient table is known by its records (any fill may have rewritten
+            // it), a persistent one by its write count as well.
+            *key = crate::bindcache::TableKey {
+                slot: t.slot,
+                persistent: t.persistent,
+                persistent_idx: t.persistent_idx,
+                table_addr: if t.persistent { t.table_addr } else { 0 },
+                version: t.version,
+            };
+        }
+        if !promoted_records(stage, roots, heap, &mut probe.guards) {
+            add(N::Uncacheable, 1);
+            return BoundByRecords::default();
+        }
+        add(N::Guards, probe.guards.len() as u64);
+        probe.seal();
+        add(N::Lookups, 1);
+        let found = cache.lookup().map(|e| RecordsReplay {
+            shifts: e.shifts,
+            srv_table_len: e.srv_table_len,
+            total_len: e.total_len,
+            args: e.args,
+        });
+        if found.is_some() {
+            add(N::Hits, 1);
+        }
+        if let Some(t) = timer {
+            add(N::ProbeSamples, 1);
+            add(N::ProbeNs, t.elapsed().as_nanos() as u64);
+        }
+        let mut bound = BoundByRecords { texture_writes, stage_moved, ..Default::default() };
+        #[cfg(feature = "diagnostics")]
+        if crate::bindcache::mode() == crate::bindcache::Mode::Verify {
+            bound.expected = found;
+            bound.probed = true;
+            bound.timed = crate::bindcache::sample();
+            return bound;
+        }
+        match found {
+            Some(replay) => bound.hit = Some(replay),
+            None => {
+                bound.probed = true;
+                bound.timed = crate::bindcache::sample();
+            }
+        }
+        bound
+    }
+
+    /// `VODKA_BIND_CACHE`: keeps what `stage` resolved (`pending`) under the records
+    /// it was looked up by, if every argument was steady, nothing it depends on changed
+    /// and its records are still those it was resolved from. Verify: compares it with
+    /// what was found.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_cache_finish(
+        &mut self,
+        list: &HostList,
+        stage: &crate::pipeline::host::Stage,
+        compute: bool,
+        heap: Option<&crate::descriptor::Heap>,
+        bound: &BoundByRecords,
+        pending: &PendingStage,
+        shifts: u32,
+        resolving_ns: u64,
+    ) {
+        use crate::bindcache::{N, add};
+        if bound.timed {
+            add(N::ResolveSamples, 1);
+            add(N::ResolveNs, resolving_ns);
+        }
+        let total = usize::from(pending.total_len);
+        #[cfg(feature = "diagnostics")]
+        if let Some(expected) = &bound.expected {
+            add(N::Compared, 1);
+            let same = expected.total_len == pending.total_len
+                && expected.srv_table_len == pending.srv_table_len
+                && expected.shifts == shifts
+                && expected.args[..total] == pending.args[..total];
+            if !pending.all_steady {
+                add(N::Unsteady, 1);
+            }
+            if !same {
+                add(N::Mismatches, 1);
+            }
+            if (!same || !pending.all_steady) && crate::bindcache::say_mismatch() {
+                let first = (0..total.max(usize::from(expected.total_len)))
+                    .find(|&i| expected.args.get(i) != pending.args.get(i));
+                tracing::warn!(
+                    same,
+                    steady = pending.all_steady,
+                    shader = ?stage.shader.hash,
+                    compute,
+                    list = list.id(),
+                    pso = format_args!("{:#x}", self.promoted_stage_cache.by_records.probe.pso_raw),
+                    shifts = format_args!("{:#x} found {:#x}", shifts, expected.shifts),
+                    lens = format_args!(
+                        "{}/{} found {}/{}",
+                        pending.srv_table_len, pending.total_len, expected.srv_table_len, expected.total_len
+                    ),
+                    first_different = ?first.map(|i| (i, pending.args.get(i), expected.args.get(i))),
+                    records = self.promoted_stage_cache.by_records.probe.guards.len(),
+                    "bind cache verify: a stage's bindings found by their records differ from a fresh resolution, \
+                     or it was not steady (VODKA_BIND_CACHE=verify; the first 24 are said)"
+                );
+            }
+        }
+        let roots = if compute { &self.compute } else { &self.graphics };
+        let cache = &mut self.promoted_stage_cache.by_records;
+        let tables = &cache.probe.tables[..usize::from(cache.probe.table_count)];
+        if !pending.all_steady
+            || list.texture_writes() != bound.texture_writes
+            || crate::descriptor::stage::moved() != bound.stage_moved
+            || !tables.iter().all(|t| !t.persistent || crate::tablefill::writes(t.persistent_idx) == t.version)
+        {
+            add(N::Refused, 1);
+            return;
+        }
+        // The records again: kept only if the resolution read those looked up by.
+        let mut after = std::mem::take(&mut cache.after);
+        let same = promoted_records(stage, roots, heap, &mut after) && after == cache.probe.guards;
+        cache.after = after;
+        if !same {
+            add(N::Refused, 1);
+            add(N::RecordsMoved, 1);
+            return;
+        }
+        // Root SRVs and CBVs may name snapshots of title memory taken at the bind: they
+        // hold until the indirect epoch moves. Table views name host slots.
+        let indirect = !stage.promoted_srvs.is_empty() || !stage.promoted_cbvs.is_empty();
+        let cache = &mut self.promoted_stage_cache.by_records;
+        cache.insert(&pending.args[..total], pending.srv_table_len, shifts, indirect);
+        add(N::Inserts, 1);
+    }
+}
+
 impl PromotedStageCache {
     /// Resolving even one earlier stage (or this stage's standing tables)
     /// can replace a staged view. Sample immediately before lookup.
@@ -1633,6 +1879,7 @@ impl PromotedStageCache {
     fn invalidate(&mut self) {
         self.epoch = PromotedStageEpoch::default();
         self.bump_generation();
+        self.by_records.invalidate();
     }
 
     #[inline]
@@ -6168,6 +6415,7 @@ impl State {
         let promoted_cache_on = promoted_stage_cache_enabled() && !crate::shows::stale_any();
         #[cfg(not(feature = "diagnostics"))]
         let promoted_cache_on = promoted_stage_cache_enabled();
+        let bind_cache = crate::bindcache::mode();
         let pso_raw = p.pso.as_raw() as usize;
         let mut writes_buffers = false;
         for stage in &p.stages {
@@ -6256,7 +6504,44 @@ impl State {
             let mut promoted_srv_shifts = 0u32;
             let mut cached_promoted_slot: Option<(usize, usize)> = None;
             let mut pending_cache: Option<PendingStage> = None;
-            if stage_cache_eligible
+            // `VODKA_BIND_CACHE` (`crate::bindcache`): in place of the promoted stage
+            // cache, the stage's bindings found by the records they were resolved from.
+            let mut bound = BoundByRecords::default();
+            if bind_cache != crate::bindcache::Mode::Off {
+                if stage_cache_eligible
+                    && let Some((refresh_key, indirect_epoch, stage_seq)) = hoisted_epochs
+                {
+                    bound = self.bind_cache_probe(
+                        list,
+                        stage,
+                        compute,
+                        list_ctx.map(|c| c.0),
+                        BindCacheAt {
+                            stage_ptr,
+                            pso_raw,
+                            refresh_key,
+                            indirect_epoch,
+                            stage_seq,
+                            live_serial: list_ctx.map_or(0, |c| c.5),
+                            heap_key: list_ctx.map_or(self.heaps[0], |c| c.2),
+                        },
+                    );
+                    if let Some(replay) = &bound.hit {
+                        promoted_srv_shifts = replay.shifts;
+                        for arg in &replay.args[..usize::from(replay.srv_table_len)] {
+                            // SAFETY: a live GPU VA / descriptor table handle resolved from
+                            // the same records under the same counts (`crate::bindcache`).
+                            unsafe { self.sent.set(list, compute, arg.param, arg.kind, arg.value) };
+                        }
+                    } else if bound.probed {
+                        pending_cache = Some(PendingStage::new(
+                            PromotedStageEpoch::default(),
+                            [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES],
+                            0,
+                        ));
+                    }
+                }
+            } else if stage_cache_eligible
                 && let Some((refresh_key, indirect_epoch, stage_seq)) = hoisted_epochs
             {
                 let texture_writes = list.texture_writes();
@@ -6291,7 +6576,8 @@ impl State {
                     pending_cache = Some(PendingStage::new(epoch, tables, table_count));
                 }
             }
-            if cached_promoted_slot.is_none() {
+            let resolving_since = bound.timed.then(std::time::Instant::now);
+            if cached_promoted_slot.is_none() && bound.hit.is_none() {
                 if !stage.promoted_srvs.is_empty() {
                     for &(srv_idx, table_slot, entry, max_bytes, param) in &stage.promoted_srvs {
                         let mut steady = true;
@@ -6430,6 +6716,7 @@ impl State {
                     }
                 }
             }
+            let mut resolving_ns = resolving_since.map_or(0, |t| t.elapsed().as_nanos() as u64);
             // The promoted sampler tables: the bound host sampler heap from
             // the title's table on (its slots are the title's own).
             for &(table_slot, first, count, param) in &stage.promoted_samplers {
@@ -6599,8 +6886,15 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
+            let resolving_since = bound.timed.then(std::time::Instant::now);
             if !stage.promoted_cbvs.is_empty() {
-                if let Some((set_idx, way_idx)) = cached_promoted_slot {
+                if let Some(replay) = &bound.hit {
+                    for arg in &replay.args[usize::from(replay.srv_table_len)..usize::from(replay.total_len)] {
+                        // SAFETY: a 256-byte aligned CBV VA resolved from the same records
+                        // under the same counts and indirect epoch (`crate::bindcache`).
+                        unsafe { self.sent.set(list, compute, arg.param, arg.kind, arg.value) };
+                    }
+                } else if let Some((set_idx, way_idx)) = cached_promoted_slot {
                     let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
                     let start = usize::from(entry.srv_table_len);
                     let end = usize::from(entry.total_len);
@@ -6623,7 +6917,14 @@ impl State {
                     }
                 }
             }
-            if let Some(pending) = &pending_cache {
+            if let Some(t) = resolving_since {
+                resolving_ns += t.elapsed().as_nanos() as u64;
+            }
+            if bound.probed {
+                if let Some(pending) = &pending_cache {
+                    self.bind_cache_finish(list, stage, compute, list_ctx.map(|c| c.0), &bound, pending, promoted_srv_shifts, resolving_ns);
+                }
+            } else if let Some(pending) = &pending_cache {
                 self.promoted_stage_cache.finish(
                     pending,
                     promoted_srv_shifts,

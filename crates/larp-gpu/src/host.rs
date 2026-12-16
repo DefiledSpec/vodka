@@ -16423,6 +16423,7 @@ impl Meter {
             crate::rt::build_line();
             crate::queue::present_line();
             crate::draw::promoted_recheck_line();
+            crate::bindcache::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]

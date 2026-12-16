@@ -80,6 +80,7 @@ mod copystat;
 pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
+mod bindcache;
 mod draw;
 mod drivercache;
 pub mod dxgi;
