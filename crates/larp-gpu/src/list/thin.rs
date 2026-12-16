@@ -1863,6 +1863,16 @@ fn promote_pending(
 /// and inherit `ABOVE_NORMAL` priority on demand, promotes still-queued recordings
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
+/// [`submitted`]'s calls, their microseconds and the longest, always
+/// counted (atomics only), said on the `heap pass:` line
+/// (`crate::draw::heap_pass_line`).
+static WAIT_TIMES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`WAIT_TIMES`] since the last call.
+pub(crate) fn take_wait_times() -> [u64; 3] {
+    std::array::from_fn(|i| WAIT_TIMES[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
@@ -2015,6 +2025,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     out.truncate(written);
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
+    WAIT_TIMES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    WAIT_TIMES[1].fetch_add(total_us, std::sync::atomic::Ordering::Relaxed);
+    WAIT_TIMES[2].fetch_max(total_us, std::sync::atomic::Ordering::Relaxed);
     if threshold != 0 && total_us >= threshold {
         tracing::info!(
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,

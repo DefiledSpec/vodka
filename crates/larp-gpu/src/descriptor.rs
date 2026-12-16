@@ -114,6 +114,12 @@ impl Heap {
             .as_deref()
     }
 
+    /// The host heap if it was made ([`Heap::host`] makes it), shared:
+    /// for `crate::draw`'s heap pre-pass, which keeps it weakly.
+    pub(crate) fn host_arc(&self) -> Option<Arc<host::HostHeap>> {
+        self.host.get().and_then(Clone::clone)
+    }
+
     /// The handle of descriptor `index` of this heap.
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
         let step = u64::from(increment(self.desc.kind)?);
