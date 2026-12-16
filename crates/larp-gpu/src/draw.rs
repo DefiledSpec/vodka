@@ -11195,13 +11195,52 @@ impl State {
             .filter(|_| !water.is_some_and(|r| r.needs_split));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let guard = kind == DISPATCH
+            && max != 0
+            && crate::indirect::guard_enabled()
+            && p.stages.first().is_some_and(|s| crate::indirect::guarded(s.shader.hash.as_str()));
+        // `VODKA_DIAG_INDIRECT` (a measurement, default off): which
+        // executions are not sent. `helped`: those with a helper pass, before
+        // the helper and the bind (nothing of them recorded); `graphics` and
+        // `all`: bound as usual, with no helper and no ExecuteIndirect.
+        let diag = crate::perf_flags::diag_indirect();
+        let skip = match diag {
+            crate::perf_flags::DIAG_INDIRECT_GRAPHICS => kind != DISPATCH,
+            crate::perf_flags::DIAG_INDIRECT_ALL => true,
+            _ => false,
+        };
+        {
+            use crate::indirect::cost;
+            cost::add(
+                match kind {
+                    DRAW => cost::DRAWS,
+                    INDEXED => cost::INDEXED,
+                    MESH => cost::MESH,
+                    _ => cost::DISPATCHES,
+                },
+                1,
+            );
+            cost::add(cost::COUNTED, u64::from(count.is_some()));
+            cost::add(cost::MAX_RECORDS, u64::from(max));
+            if diag == crate::perf_flags::DIAG_INDIRECT_HELPED && (expand_rects || parts.is_some() || guard) {
+                cost::add(cost::SKIPPED, 1);
+                args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+                if let Some((s, at)) = &counter {
+                    s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
+                }
+                return true;
+            }
+        }
         let (clamped, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
             }
             let mut ran_compute = false;
-            let resolved = if expand_rects {
+            let resolved = if skip {
+                // Not sent (`VODKA_DIAG_INDIRECT`): no helper pass either.
+                Some((None, offset, kind, stride))
+            } else if expand_rects {
                 let list_id = list.id();
                 let epoch = list.indirect_epoch();
                 let cached = self.rect_indirect_cache.as_ref().filter(|c| {
@@ -11214,6 +11253,7 @@ impl State {
                         && c.count == count
                 });
                 if let Some(c) = cached {
+                    crate::indirect::cost::add(crate::indirect::cost::RECT_CACHED, 1);
                     Some((Some(c.buffer.clone()), c.offset, DRAW, c.dst_stride))
                 } else {
                     let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
@@ -11228,7 +11268,9 @@ impl State {
                         Some((buf, off, dst_stride)) => {
                             if max > 0 {
                                 ran_compute = true;
+                                crate::indirect::cost::add(crate::indirect::cost::HELPER_PASSES, 1);
                             }
+                            crate::indirect::cost::add(crate::indirect::cost::RECT_EXPANDED, 1);
                             self.rect_indirect_cache = Some(RectIndirectCache {
                                 list_id,
                                 epoch,
@@ -11249,12 +11291,12 @@ impl State {
             } else if parts.is_some() {
                 ran_compute = true;
                 crate::indirect::bound_split(list, (&args.buffer, offset), hash.unwrap_or_default())
-                    .map(|(b, o)| (Some(b), o, kind, stride))
-            } else if kind == DISPATCH
-                && max != 0
-                && crate::indirect::guard_enabled()
-                && p.stages.first().is_some_and(|s| crate::indirect::guarded(s.shader.hash.as_str()))
-            {
+                    .map(|(b, o)| {
+                        crate::indirect::cost::add(crate::indirect::cost::SPLIT, 1);
+                        crate::indirect::cost::add(crate::indirect::cost::HELPER_PASSES, 1);
+                        (Some(b), o, kind, stride)
+                    })
+            } else if guard {
                 // Bound RT lighting records before ExecuteIndirect. Rebind the
                 // original compute root and pipeline after the clamp pass.
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
@@ -11263,6 +11305,8 @@ impl State {
                     .map(|(b, o)| {
                         static LOGGED: std::sync::Once = std::sync::Once::new();
                         LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (LARP_GUARD_RT_DISPATCH=1)"));
+                        crate::indirect::cost::add(crate::indirect::cost::GUARDED, 1);
+                        crate::indirect::cost::add(crate::indirect::cost::HELPER_PASSES, 1);
                         (Some(b), o, kind, stride)
                     })
             } else {
@@ -11364,7 +11408,11 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached on `self.last_sig`.
         let signature = &self.last_sig.2.as_ref().unwrap().0;
-        if let Some((param, dword)) = parts {
+        if skip {
+            // `VODKA_DIAG_INDIRECT`: bound, not sent.
+            crate::indirect::cost::add(crate::indirect::cost::SKIPPED, 1);
+        } else if let Some((param, dword)) = parts {
+            crate::indirect::cost::add(crate::indirect::cost::HOST_CALLS, u64::from(crate::indirect::SPLIT));
             unsafe {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
@@ -11375,6 +11423,8 @@ impl State {
             }
             self.sent.forget(true, param);
         } else {
+            crate::indirect::cost::add(crate::indirect::cost::HOST_CALLS, 1);
+            crate::indirect::cost::add(crate::indirect::cost::PLAIN, u64::from(clamped.is_none()));
             unsafe {
                 list.list.ExecuteIndirect(
                     signature,

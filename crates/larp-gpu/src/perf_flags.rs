@@ -98,7 +98,63 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     EARLY_PRELUDE,
     EARLY_MIPS,
     DIAG_MESH,
+    DIAG_INDIRECT,
 ];
+
+const DIAG_INDIRECT: &str = "VODKA_DIAG_INDIRECT";
+
+/// [`diag_indirect`]: indirect executions that need a host helper pass
+/// (rectangle expansion, a dispatch in parts, the RT guard) are not sent,
+/// nor their helper.
+pub(crate) const DIAG_INDIRECT_HELPED: u8 = 1;
+/// [`diag_indirect`]: indirect draws and mesh dispatches are not sent.
+pub(crate) const DIAG_INDIRECT_GRAPHICS: u8 = 2;
+/// [`diag_indirect`]: no indirect execution is sent (compute too).
+pub(crate) const DIAG_INDIRECT_ALL: u8 = 3;
+
+/// `VODKA_DIAG_INDIRECT`, a measurement of where the card's time goes that
+/// CHANGES WHAT IS DRAWN (default off; for a short A/B with
+/// `VODKA_GPU_PROFILE=1` only, never to play with). It covers the title's
+/// ExecuteIndirect calls (`crate::draw::State::execute_indirect`), which
+/// `VODKA_DIAG_MESH` does not:
+/// - `helped` (or `1`): the executions the host records a helper pass for
+///   (a clamp dispatch and a buffer barrier: indirect rectangles expanded,
+///   a dispatch in parts, `LARP_GUARD_RT_DISPATCH`) are not sent, nor is
+///   their helper. Their saving bounds what the helpers cost from above.
+/// - `graphics` (or `2`): every indirect draw and mesh dispatch is bound
+///   as usual and not sent (nor any helper of it).
+/// - `all` (or `3`): as `graphics`, and indirect compute dispatches too.
+///
+/// The `indirect:` line beside the `barriers:` line counts what was sent
+/// and skipped. Nothing waits on the GPU for what a skipped execution would
+/// have written: the picture goes wrong, the card is not held. Read once.
+#[inline]
+pub(crate) fn diag_indirect() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var(DIAG_INDIRECT).ok();
+        let mode = diag_indirect_of(value.as_deref());
+        tracing::info!(
+            mode,
+            value = value.as_deref().unwrap_or(""),
+            "perf: indirect executions for a GPU time measurement, 0 as sent, 1 not those with a host helper, 2 no \
+             draws or mesh, 3 none ({DIAG_INDIRECT})"
+        );
+        if mode != 0 {
+            tracing::warn!("{DIAG_INDIRECT} is on: indirect executions are not run as the title asks (a measurement only)");
+        }
+        mode
+    })
+}
+
+fn diag_indirect_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("helped") => DIAG_INDIRECT_HELPED,
+        Some(v) if v == "2" || v.eq_ignore_ascii_case("graphics") => DIAG_INDIRECT_GRAPHICS,
+        Some(v) if v == "3" || v.eq_ignore_ascii_case("all") => DIAG_INDIRECT_ALL,
+        _ => 0,
+    }
+}
 
 const DIAG_MESH: &str = "VODKA_DIAG_MESH";
 
@@ -702,6 +758,24 @@ mod tests {
         }
         for v in ["2", "skip", " SKIP "] {
             assert_eq!(of(Some(v)), DIAG_MESH_SKIP, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn diag_indirect_takes_a_word_or_stays_off() {
+        use super::{DIAG_INDIRECT_ALL, DIAG_INDIRECT_GRAPHICS, DIAG_INDIRECT_HELPED, diag_indirect_of as of};
+        assert_eq!(of(None), 0);
+        for v in ["", "0", "off", "no", "on", "true", "4", "skip"] {
+            assert_eq!(of(Some(v)), 0, "{v:?}");
+        }
+        for v in ["1", "helped", " HELPED "] {
+            assert_eq!(of(Some(v)), DIAG_INDIRECT_HELPED, "{v:?}");
+        }
+        for v in ["2", "graphics", " Graphics\r\n"] {
+            assert_eq!(of(Some(v)), DIAG_INDIRECT_GRAPHICS, "{v:?}");
+        }
+        for v in ["3", "all", " ALL "] {
+            assert_eq!(of(Some(v)), DIAG_INDIRECT_ALL, "{v:?}");
         }
     }
 

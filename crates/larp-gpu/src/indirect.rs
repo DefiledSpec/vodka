@@ -1009,6 +1009,124 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
     }
 }
 
+/// What the host records on the card for the title's indirect executions
+/// (`crate::draw::State::execute_indirect`), counted in every build and
+/// said per frame beside the `barriers:` line (`indirect:`).
+pub(crate) mod cost {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Executions that reached the host's ExecuteIndirect (sent or skipped
+    /// by `VODKA_DIAG_INDIRECT`), by kind.
+    pub(crate) const DRAWS: usize = 0;
+    pub(crate) const INDEXED: usize = 1;
+    pub(crate) const MESH: usize = 2;
+    pub(crate) const DISPATCHES: usize = 3;
+    /// Of them, with a count buffer.
+    pub(crate) const COUNTED: usize = 4;
+    /// The records they could run (the sum of their maximum counts).
+    pub(crate) const MAX_RECORDS: usize = 5;
+    /// Executed as the title made them: no helper pass, one ExecuteIndirect.
+    pub(crate) const PLAIN: usize = 6;
+    /// Indirect rectangles expanded by a clamp pass now, and those that
+    /// reused the list's last expansion.
+    pub(crate) const RECT_EXPANDED: usize = 7;
+    pub(crate) const RECT_CACHED: usize = 8;
+    /// Dispatches in parts ([`super::bound_split`]): a clamp pass and
+    /// [`super::SPLIT`] ExecuteIndirect calls.
+    pub(crate) const SPLIT: usize = 9;
+    /// Dispatches bound by the RT guard (`LARP_GUARD_RT_DISPATCH`).
+    pub(crate) const GUARDED: usize = 10;
+    /// Helper passes recorded: clamp dispatches, each with one buffer
+    /// barrier after it ([`crate::barriers::clamp_after`]).
+    pub(crate) const HELPER_PASSES: usize = 11;
+    /// Host ExecuteIndirect calls recorded.
+    pub(crate) const HOST_CALLS: usize = 12;
+    /// Executions not sent (`VODKA_DIAG_INDIRECT`).
+    pub(crate) const SKIPPED: usize = 13;
+    /// Executions refused by the host (no pipeline, bind failed, ...).
+    pub(crate) const REFUSED: usize = 14;
+    const N: usize = 15;
+
+    #[repr(align(128))]
+    struct Shard([AtomicU64; N]);
+    const SHARDS: usize = 8;
+    static COUNTS: [Shard; SHARDS] = [const { Shard([const { AtomicU64::new(0) }; N]) }; SHARDS];
+
+    #[inline]
+    fn shard() -> &'static Shard {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        thread_local! {
+            static IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+        }
+        let idx = IDX.with(|c| {
+            let mut v = c.get();
+            if v == usize::MAX {
+                v = NEXT.fetch_add(1, Relaxed) % SHARDS;
+                c.set(v);
+            }
+            v
+        });
+        &COUNTS[idx]
+    }
+
+    #[inline]
+    pub(crate) fn add(what: usize, n: u64) {
+        if n != 0 {
+            shard().0[what].fetch_add(n, Relaxed);
+        }
+    }
+
+    /// The `indirect:` line over `secs` seconds and `frames` frames, the
+    /// counts taken.
+    pub(crate) fn line(secs: f64, frames: f64) {
+        let mut c = [0u64; N];
+        for s in &COUNTS {
+            for (i, n) in s.0.iter().enumerate() {
+                c[i] += n.swap(0, Relaxed);
+            }
+        }
+        tracing::info!("{}", text(&c, secs, frames));
+    }
+
+    fn text(c: &[u64; N], secs: f64, frames: f64) -> String {
+        let f = |i: usize| if frames > 0.0 { c[i] as f64 / frames } else { 0.0 };
+        format!(
+            "indirect: secs={secs:.1} frames={frames:.0} per frame: executions={:.1} (draws={:.1} indexed={:.1} \
+             mesh={:.1} dispatches={:.1}) counted={:.1} max_records={:.0} | plain={:.1} rect_expanded={:.1} \
+             rect_cached={:.1} split={:.1} guarded={:.1} | host helper passes={:.1} (each a clamp dispatch and a \
+             buffer barrier) host ExecuteIndirect calls={:.1} | skipped={:.1} refused={:.1}",
+            f(DRAWS) + f(INDEXED) + f(MESH) + f(DISPATCHES),
+            f(DRAWS),
+            f(INDEXED),
+            f(MESH),
+            f(DISPATCHES),
+            f(COUNTED),
+            f(MAX_RECORDS),
+            f(PLAIN),
+            f(RECT_EXPANDED),
+            f(RECT_CACHED),
+            f(SPLIT),
+            f(GUARDED),
+            f(HELPER_PASSES),
+            f(HOST_CALLS),
+            f(SKIPPED),
+            f(REFUSED),
+        )
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_line_says_each_count_per_frame() {
+        let mut c = [0u64; N];
+        for (i, n) in c.iter_mut().enumerate() {
+            *n = (i as u64 + 1) * 2;
+        }
+        let line = text(&c, 10.04, 2.0);
+        assert!(line.starts_with("indirect: secs=10.0 frames=2 per frame: executions=10.0 (draws=1.0"), "{line}");
+        assert!(line.ends_with("skipped=14.0 refused=15.0"), "{line}");
+    }
+}
+
 #[cfg(test)]
 mod guarded_tests {
     use super::*;
