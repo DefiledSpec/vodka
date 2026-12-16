@@ -100,7 +100,28 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     PRESENT_AHEAD,
     HEAP_PREPASS,
     SUBMIT_STATS,
+    HEAP_PASS_LEAN,
 ];
+
+const HEAP_PASS_LEAN: &str = "VODKA_HEAP_PASS_LEAN";
+
+/// `VODKA_HEAP_PASS_LEAN=1` (default off): the once-a-frame heap
+/// buffer-view pass (`crate::draw`'s `heap_buffers`) holds its lock for
+/// less, and is not left off the CPU holding it. Its list's holds of the
+/// copies that are only held (some 4,000 `Arc` clones and map inserts) are
+/// made after the lock, not under it; the refreshes it queues and the frame
+/// stamp stay under it, in the same order. The pass's thread runs at
+/// `THREAD_PRIORITY_HIGHEST` while it holds the lock and is put back after
+/// (`PassBoost`). Off: as before. Read once.
+#[inline]
+pub(crate) fn heap_pass_lean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(HEAP_PASS_LEAN).ok().as_deref());
+        tracing::info!(on, "perf: heap buffer-view pass: holds after its lock, its thread raised while it holds it ({HEAP_PASS_LEAN})");
+        on
+    })
+}
 
 const SUBMIT_STATS: &str = "VODKA_SUBMIT_STATS";
 

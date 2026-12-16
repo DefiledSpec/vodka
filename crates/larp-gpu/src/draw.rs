@@ -3414,7 +3414,7 @@ pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 /// of the refreshes on the list, and the slots looked at; the pre-passes
 /// (`VODKA_HEAP_PREPASS`, [`prepass`]): how many, their microseconds, the
 /// longest, the slots they looked at, and how many found a pass running.
-static HEAP_PASS_TIMES: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static HEAP_PASS_TIMES: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 const HP_PASSES: usize = 0;
 const HP_PASS_US: usize = 1;
 const HP_PASS_MAX: usize = 2;
@@ -3430,6 +3430,63 @@ const HP_PRE_US: usize = 11;
 const HP_PRE_MAX: usize = 12;
 const HP_PRE_LOOKED: usize = 13;
 const HP_PRE_BUSY: usize = 14;
+/// `VODKA_HEAP_PASS_LEAN`: the pass list's holds made after the lock
+/// (microseconds), and the passes whose thread was raised while it held it.
+const HP_HOLD_US: usize = 15;
+const HP_BOOSTS: usize = 16;
+
+/// `VODKA_HEAP_PASS_LEAN` (`crate::perf_flags::heap_pass_lean`): the frame
+/// pass's thread at `THREAD_PRIORITY_HIGHEST` while it holds the pass lock,
+/// so the lists waiting for it are not left waiting while it is
+/// descheduled mid-pass (as long off the CPU as on it, a profile showed).
+/// Raised only from below; put back to what it was only if it is still
+/// where this put it: a boost or its end by `crate::list::thin` meanwhile
+/// (another thread, `changed_on`) is the newer choice and stays. Every
+/// change is told to `crate::threadprio`.
+struct PassBoost(Option<i32>);
+
+impl PassBoost {
+    fn raise() -> Self {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            };
+            // SAFETY: the calling thread's pseudo-handle, used on it.
+            unsafe {
+                let me = GetCurrentThread();
+                let before = GetThreadPriority(me);
+                if before != crate::threadprio::ERROR_RETURN
+                    && before < THREAD_PRIORITY_HIGHEST
+                    && SetThreadPriority(me, THREAD_PRIORITY_HIGHEST) != 0
+                {
+                    crate::threadprio::changed_on(me as usize);
+                    HEAP_PASS_TIMES[HP_BOOSTS].fetch_add(1, Ordering::Relaxed);
+                    return Self(Some(before));
+                }
+            }
+        }
+        Self(None)
+    }
+}
+
+impl Drop for PassBoost {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(before) = self.0.take() {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            };
+            // SAFETY: as in `raise`.
+            unsafe {
+                let me = GetCurrentThread();
+                if GetThreadPriority(me) == THREAD_PRIORITY_HIGHEST && SetThreadPriority(me, before) != 0 {
+                    crate::threadprio::changed_on(me as usize);
+                }
+            }
+        }
+    }
+}
 
 /// The frame stamp of the last heap buffer-view pass ([`HeapPass`]) and the
 /// lock every pass runs under, the pre-pass's ([`prepass`]) too.
@@ -3806,6 +3863,8 @@ pub(crate) fn heap_pass_line() {
         pre_max,
         pre_looked,
         pre_busy,
+        hold_us,
+        boosts,
     ] = std::array::from_fn(|i| HEAP_PASS_TIMES[i].swap(0, Ordering::Relaxed));
     let [thin_calls, thin_us, thin_max] = crate::list::thin_wait_times();
     let ms = |us: u64| us as f64 / 1e3;
@@ -3815,7 +3874,7 @@ pub(crate) fn heap_pass_line() {
          wait_ms_sum={:.1} wait_ms_max={:.2} nowait_skips={went_on} nowait={} look_ms_avg={:.2} queue_ms_avg={:.2} \
          looked_avg={:.0} wait_ms_per_pass={:.2} thin_calls={thin_calls} thin_ms_sum={:.1} thin_ms_per_pass={:.2} \
          thin_ms_max={:.2} prepass_ms={} prepasses={pre} prepass_ms_sum={:.1} prepass_ms_max={:.2} \
-         prepass_looked_avg={:.0} prepass_busy={pre_busy}",
+         prepass_looked_avg={:.0} prepass_busy={pre_busy} lean={} hold_ms_avg={:.2} boosts={boosts}",
         ms(pass_us),
         per(pass_us, passes) / 1e3,
         ms(pass_max),
@@ -3833,6 +3892,8 @@ pub(crate) fn heap_pass_line() {
         ms(pre_us),
         ms(pre_max),
         per(pre_looked, pre),
+        u8::from(crate::perf_flags::heap_pass_lean()),
+        per(hold_us, passes) / 1e3,
     );
 }
 
@@ -6911,6 +6972,9 @@ impl State {
         let Some(pass) = HeapPass::begin(&HEAP_PASS_FRAME, &HEAP_PASS_LOCK, frame, nowait) else {
             return Some(gpu);
         };
+        // `VODKA_HEAP_PASS_LEAN`: raised while it holds the lock ([`PassBoost`]).
+        let lean = crate::perf_flags::heap_pass_lean();
+        let boost = if lean { PassBoost::raise() } else { PassBoost(None) };
         let started = std::time::Instant::now();
         prepass::kick(heap);
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
@@ -6938,6 +7002,11 @@ impl State {
         let needs_owned_use = |shadow: &crate::shadow::Shadow| {
             cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()
         };
+        if lean {
+            Self::heap_pass_lean(list, pass, boost, started, looked_us, looked, views, &spans, needs_owned_use);
+            return Some(gpu);
+        }
+        drop(boost);
         let mut held_fallback = false;
         list.defer_refresh_batch(|batch| {
             for (shadow, from, to) in spans.iter() {
@@ -6985,6 +7054,75 @@ impl State {
             );
         }
         Some(gpu)
+    }
+
+    /// `VODKA_HEAP_PASS_LEAN` (`crate::perf_flags::heap_pass_lean`): the end
+    /// of [`State::heap_buffers`]'s pass, with less under the pass lock.
+    /// Under it, as before: the refreshes of the copies that are not only
+    /// held (steps on the list, queued before the frame stamp is published,
+    /// larp #5504), then the stamp. After it, the list's holds of the
+    /// copies that are only held (`hold_plain`, or `owned_use`): they are
+    /// the list's own, which nothing reads before its submission, and the
+    /// list goes on being recorded on this thread, so it holds the same
+    /// copies when it is submitted; a list that skips the pass holds none of
+    /// them either way. The spans keep every copy alive meanwhile. The
+    /// thread's boost ends with the lock.
+    #[allow(clippy::too_many_arguments)]
+    fn heap_pass_lean(
+        list: &HostList,
+        pass: HeapPass<'_>,
+        boost: PassBoost,
+        started: std::time::Instant,
+        looked_us: u64,
+        looked: usize,
+        views: u32,
+        spans: &std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>,
+        needs_owned_use: impl Fn(&crate::shadow::Shadow) -> bool,
+    ) {
+        // Which spans are only held, read once: the two halves must agree.
+        let held: Vec<bool> = spans.iter().map(|(shadow, ..)| shadow.only_held()).collect();
+        if held.iter().any(|&h| !h) {
+            list.defer_refresh_batch(|batch| {
+                for ((shadow, from, to), &only_held) in spans.iter().zip(&held) {
+                    if !only_held {
+                        let len = to - from;
+                        batch.refresh(shadow, *from, len, Ask::sized(Who::HeapViews, len));
+                    }
+                }
+            });
+        }
+        HEAP_PASS_TIMES[HP_LOOK_US].fetch_add(looked_us, Ordering::Relaxed);
+        HEAP_PASS_TIMES[HP_LOOKED].fetch_add(looked as u64, Ordering::Relaxed);
+        HEAP_PASS_TIMES[HP_QUEUE_US]
+            .fetch_add((started.elapsed().as_micros() as u64).saturating_sub(looked_us), Ordering::Relaxed);
+        pass.finish();
+        drop(boost);
+        let holding = std::time::Instant::now();
+        let mut held_fallback = false;
+        list.defer_refresh_batch(|batch| {
+            for ((shadow, ..), &only_held) in spans.iter().zip(&held) {
+                if only_held {
+                    if needs_owned_use(shadow) {
+                        held_fallback = true;
+                    } else {
+                        batch.hold_plain(shadow);
+                    }
+                }
+            }
+        });
+        if held_fallback {
+            for ((shadow, from, to), &only_held) in spans.iter().zip(&held) {
+                if only_held && needs_owned_use(shadow) {
+                    shadow.owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+                }
+            }
+        }
+        HEAP_PASS_TIMES[HP_HOLD_US].fetch_add(holding.elapsed().as_micros() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[0].fetch_add(looked as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
+        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let _ = views;
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group
