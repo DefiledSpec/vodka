@@ -120,7 +120,11 @@ pub(crate) const JOIN_REFUSED: usize = 51;
 /// checked and failed.
 pub(crate) const JOIN_CHECKED: usize = 52;
 pub(crate) const JOIN_CHECK_FAILED: usize = 53;
-pub(crate) const COUNTERS: usize = 54;
+/// b33b: waits behind queued title barriers with texture entries (not
+/// joined), and joins dropped for breaking D3D12's basic rules (must be 0).
+pub(crate) const JOIN_WAIT_TEXTURES: usize = 54;
+pub(crate) const JOIN_INVALID: usize = 55;
+pub(crate) const COUNTERS: usize = 56;
 
 static TOTAL: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -323,11 +327,12 @@ pub(crate) fn line(frames: f64) {
         )
     };
     tracing::info!(
-        "{}{drop} | join on={} wait_behind_title={:.1} card_wait_title_queued={:.1} title_behind_wait={:.1} \
-         title_split={:.1} joined_waits={:.1} joined_titles={:.1} bridges={:.1} refused={:.1} checked={:.1} check_failed={}",
+        "{}{drop} | join on={} wait_behind_title={:.1} of_them_with_textures={:.1} card_wait_title_queued={:.1} title_behind_wait={:.1} \
+         title_split={:.1} joined_waits={:.1} joined_titles={:.1} bridges={:.1} refused={:.1} invalid={} checked={:.1} check_failed={}",
         text(&counts, secs, counted),
         u8::from(crate::perf_flags::barrier_join()),
         f(JOIN_WAIT_BEHIND_TITLE),
+        f(JOIN_WAIT_TEXTURES),
         f(JOIN_CARD_WAIT_QUEUED),
         f(JOIN_TITLE_BEHIND_WAIT),
         f(JOIN_TITLE_SPLIT),
@@ -335,6 +340,7 @@ pub(crate) fn line(frames: f64) {
         f(JOIN_TITLES),
         f(JOIN_BRIDGES),
         f(JOIN_REFUSED),
+        counts[JOIN_INVALID],
         f(JOIN_CHECKED),
         counts[JOIN_CHECK_FAILED],
     );

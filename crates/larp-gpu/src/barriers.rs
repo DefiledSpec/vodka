@@ -93,6 +93,7 @@ use crate::host::HostList;
 
 pub(crate) mod census;
 mod join;
+pub(crate) use join::said_on_fail;
 
 /// A title call queued right behind a wait of the layer's own (`join`).
 pub(crate) fn count_title_behind_wait() {

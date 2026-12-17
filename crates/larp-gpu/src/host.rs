@@ -2896,6 +2896,9 @@ pub(crate) struct HostList {
     /// A wait of the layer's own was the last thing recorded on the list
     /// (counted, `crate::barriers::join`).
     wait_last: std::sync::atomic::AtomicBool,
+    /// The last joined barrier call recorded (`VODKA_BARRIER_JOIN`), said
+    /// if the list fails to close.
+    last_joined: Mutex<Option<(Vec<crate::barriers::Global>, Vec<[u32; 4]>)>>,
     /// `VODKA_BARRIER_CENSUS`: the list's simulation
     /// (`crate::barriers::census::Sim`).
     census: Mutex<crate::barriers::census::Sim>,
@@ -8401,6 +8404,7 @@ impl Host {
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
                 wait_last: std::sync::atomic::AtomicBool::new(false),
+                last_joined: Mutex::default(),
                 census: Mutex::default(),
                 copy_run: Mutex::default(),
                 copy_run_open: std::sync::atomic::AtomicBool::new(false),
@@ -13030,6 +13034,11 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            if let Some((globals, buffers)) = self.last_joined.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                && !globals.is_empty()
+            {
+                tracing::error!("{}", crate::barriers::said_on_fail(globals, buffers));
+            }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -13046,6 +13055,10 @@ impl HostList {
         let started = std::time::Instant::now();
         self.finish_pending_close();
         self.clear();
+        if let Some(last) = self.last_joined.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            last.0.clear();
+            last.1.clear();
+        }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -13300,6 +13313,18 @@ impl HostList {
             self.has_pending_barriers.store(false, Ordering::Relaxed);
         }
         recorded
+    }
+
+    /// Keeps the joined barrier call about to be recorded (its globals,
+    /// and its buffers' syncs and accesses), said if the list fails to
+    /// close.
+    pub(crate) fn keep_joined(&self, globals: &[crate::barriers::Global], buffers: &[[u32; 4]]) {
+        let mut last = self.last_joined.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, b) = last.get_or_insert_with(Default::default);
+        g.clear();
+        g.extend_from_slice(globals);
+        b.clear();
+        b.extend_from_slice(buffers);
     }
 
     /// A wait of the layer's own was (`true`) the last thing recorded.

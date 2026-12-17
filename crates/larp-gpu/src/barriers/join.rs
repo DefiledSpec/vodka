@@ -20,6 +20,15 @@
 //! Not joined: either side with a split, discard, undefined layout or
 //! no-access entry ([`super::ordering_boundary`]), or the same texture
 //! range on both sides.
+//!
+//! b33b: texture entries on either side are never joined. b33 widened
+//! texture syncs for the chain, and a host list then failed to close
+//! (E_INVALIDARG) during loading; a joined call now holds only global
+//! barriers (the queued title ones, the wait's, the bridges, each pair of
+//! sync and access taken whole from an entry of the two calls, or any
+//! access) and the wait's buffer barriers, and is checked for D3D12's
+//! basic rules before it is recorded ([`valid`]). The last joined call of
+//! a list is kept and said if the list does not close ([`said_on_fail`]).
 
 use super::*;
 
@@ -243,7 +252,8 @@ fn check(
 /// where [`Batch::try_merge`] refuses them for textures queued and
 /// global entries next. `false`: not joined (record the batch first).
 pub(super) fn title(batch: &mut Batch, globals: &[Global], textures: &[Texture]) -> bool {
-    if !crate::perf_flags::barrier_join() {
+    // b33b: never (the queued textures would need their syncs widened).
+    if !crate::perf_flags::barrier_join() || !batch.textures.is_empty() || !textures.is_empty() {
         return false;
     }
     let mut b_textures = textures.to_vec();
@@ -273,16 +283,51 @@ pub(super) fn wait(list: &HostList, globals: &[Global], buffers: &[Buffer]) -> b
         return false;
     }
     list.with_queued_barriers(|batch| {
+        if !batch.textures.is_empty() {
+            totals::add([(totals::JOIN_WAIT_TEXTURES, 1)]);
+            return false;
+        }
+        let before = batch.globals.clone();
         let mut a_globals = std::mem::take(&mut batch.globals);
         let mut none = Vec::new();
-        let joined = join(&mut a_globals, &mut batch.textures, globals, buffers, &mut none);
-        batch.globals = a_globals;
-        if joined {
-            record_joined(list, &batch.globals, buffers, &batch.textures);
-            totals::add([(totals::JOIN_WAITS, 1)]);
+        let joined = join(&mut a_globals, &mut [], globals, buffers, &mut none);
+        if !joined {
+            a_globals.truncate(0);
         }
-        joined
+        if joined && !valid(&a_globals, buffers) {
+            totals::add([(totals::JOIN_INVALID, 1)]);
+            // Not joined: the queue stays as it was.
+            a_globals.truncate(0);
+        }
+        if a_globals.is_empty() {
+            batch.globals = before;
+            return false;
+        }
+        batch.globals = a_globals;
+        let kept: smallvec::SmallVec<[[u32; 4]; 2]> =
+            buffers.iter().map(|b| [b.sync[0], b.sync[1], b.access[0], b.access[1]]).collect();
+        list.keep_joined(&batch.globals, &kept);
+        record_joined(list, &batch.globals, buffers, &[]);
+        totals::add([(totals::JOIN_WAITS, 1)]);
+        true
     })
+}
+
+/// D3D12's basic rules for the entries of a joined call: no split, no
+/// NO_ACCESS, sync NONE nowhere, and a global's
+/// access pair one D3D12 takes in a global barrier.
+fn valid(globals: &[Global], buffers: &[Buffer]) -> bool {
+    let sync_ok = |s: u32| s != SYNC_NONE && s & SYNC_SPLIT == 0;
+    let access_ok = |a: u32| a != ACCESS_NO_ACCESS;
+    globals.iter().all(|g| {
+        g.sync.iter().all(|&s| sync_ok(s)) && g.access.iter().all(|&a| access_ok(a)) && g.global_takes()
+    }) && buffers.iter().all(|b| b.sync.iter().all(|&s| sync_ok(s)) && b.access.iter().all(|&a| access_ok(a)))
+}
+
+/// The text of a joined call kept by a list (`HostList::keep_joined`),
+/// said when the list fails to close.
+pub(crate) fn said_on_fail(globals: &[Global], buffers: &[[u32; 4]]) -> String {
+    format!("last joined Barrier call: globals {globals:?}, buffers (sync before, after, access before, after) {buffers:?}")
 }
 
 /// A card-copy wait recorded while title barriers stay queued on `list`
