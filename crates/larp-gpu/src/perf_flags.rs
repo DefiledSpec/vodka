@@ -102,6 +102,7 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     BARRIER_DROP,
     BARRIER_JOIN,
     GPU_RANK,
+    KNOCK,
     HEAP_PREPASS,
     SUBMIT_STATS,
     HEAP_PASS_LEAN,
@@ -605,6 +606,42 @@ fn gpu_rank_of(value: Option<&str>) -> u32 {
         Some("1" | "on" | "true" | "yes") => 16,
         Some("all" | "every") => 1,
         Some(n) => n.parse::<u32>().map_or(16, |n| n.max(1)),
+    }
+}
+
+const KNOCK: &str = "VODKA_KNOCK";
+
+/// Knockouts of [`knock`].
+pub(crate) const KNOCK_INDIRECT_MESH: u8 = 1;
+pub(crate) const KNOCK_MESH_PS: u8 = 2;
+pub(crate) const KNOCK_MESH_CULL: u8 = 3;
+
+/// `VODKA_KNOCK` (default off), a DIAGNOSTIC: the picture is wrong on
+/// purpose. `indirect_mesh`: the title's indirect mesh dispatches are not
+/// recorded (what they cost in all). `mesh_ps`: mesh pipelines are made
+/// without their pixel shader (what shading costs). `mesh_cull`: indirect
+/// mesh dispatches run with empty scissor rectangles (mesh shaders run,
+/// nothing is rasterized or shaded). Nothing else changes: no fence, count
+/// buffer or barrier is skipped. Read once.
+#[inline]
+pub(crate) fn knock() -> u8 {
+    static WHICH: OnceLock<u8> = OnceLock::new();
+    *WHICH.get_or_init(|| {
+        let which = knock_of(std::env::var(KNOCK).ok().as_deref());
+        if which != 0 {
+            tracing::warn!(which, "perf: DIAGNOSTIC knockout, the picture is wrong on purpose ({KNOCK})");
+        }
+        which
+    })
+}
+
+/// [`knock`]'s knockout for a value.
+fn knock_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("indirect_mesh" | "indirect-mesh") => KNOCK_INDIRECT_MESH,
+        Some("mesh_ps" | "mesh-ps") => KNOCK_MESH_PS,
+        Some("mesh_cull" | "mesh-cull" | "mesh_scissor") => KNOCK_MESH_CULL,
+        _ => 0,
     }
 }
 

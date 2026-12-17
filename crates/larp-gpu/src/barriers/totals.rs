@@ -124,7 +124,28 @@ pub(crate) const JOIN_CHECK_FAILED: usize = 53;
 /// joined), and joins dropped for breaking D3D12's basic rules (must be 0).
 pub(crate) const JOIN_WAIT_TEXTURES: usize = 54;
 pub(crate) const JOIN_INVALID: usize = 55;
-pub(crate) const COUNTERS: usize = 56;
+/// b35, always counted: the title's indirect executions (`crate::draw`
+/// `execute_indirect`), the host ExecuteIndirect calls made of them, those
+/// with a count buffer, the mesh ones; executions with the state of the one
+/// before on the same list and nothing recorded between (`same`), of them
+/// reading the records right behind the one before's (`adjacent`); runs
+/// of such executions reaching 2, 5 and 17; and `VODKA_KNOCK` executions
+/// knocked out and not (no scissors to empty).
+pub(crate) const IND_EXECS: usize = 56;
+pub(crate) const IND_EI_CALLS: usize = 57;
+pub(crate) const IND_WITH_COUNT: usize = 58;
+pub(crate) const IND_MESH: usize = 59;
+pub(crate) const IND_SAME: usize = 60;
+pub(crate) const IND_ADJACENT: usize = 61;
+pub(crate) const IND_RUNS2: usize = 62;
+pub(crate) const IND_RUNS5: usize = 63;
+pub(crate) const IND_RUNS17: usize = 64;
+pub(crate) const KNOCKED: usize = 65;
+pub(crate) const KNOCK_NOT_APPLIED: usize = 66;
+pub(crate) const COUNTERS: usize = 67;
+
+/// The longest run of same-state indirect executions since the line before.
+pub(crate) static IND_LONGEST: AtomicU64 = AtomicU64::new(0);
 
 static TOTAL: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -343,6 +364,22 @@ pub(crate) fn line(frames: f64) {
         counts[JOIN_INVALID],
         f(JOIN_CHECKED),
         counts[JOIN_CHECK_FAILED],
+    );
+    tracing::info!(
+        "indirect: per frame: executions={:.1} ExecuteIndirect calls={:.1} with_count={:.1} mesh={:.1} same_state={:.1} adjacent={:.1} runs>=2={:.1} runs>=5={:.1} runs>=17={:.1} longest_run={} | knock={} knocked={:.1} not_knocked={:.1}",
+        f(IND_EXECS),
+        f(IND_EI_CALLS),
+        f(IND_WITH_COUNT),
+        f(IND_MESH),
+        f(IND_SAME),
+        f(IND_ADJACENT),
+        f(IND_RUNS2),
+        f(IND_RUNS5),
+        f(IND_RUNS17),
+        IND_LONGEST.swap(0, Relaxed),
+        crate::perf_flags::knock(),
+        f(KNOCKED),
+        f(KNOCK_NOT_APPLIED),
     );
     super::gputime::line(secs, counted);
     super::census::line(secs, counted, if counted > 0.0 { counts[CALLS] as f64 / counted } else { 0.0 });

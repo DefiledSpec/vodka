@@ -710,6 +710,10 @@ pub(crate) struct State {
     /// 1-entry MRU host command signature for `execute_indirect`, avoiding
     /// 3x thread-local `RefCell` scans per indirect draw.
     last_sig: (u32, u32, Option<CachedSig>),
+    /// The b35 census: the indirect execution before on the list, and the
+    /// length of the run of same-state executions it ended.
+    indirect_last: IndirectLast,
+    indirect_run: u64,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -4918,6 +4922,8 @@ impl State {
             place_slab,
             last_staged_heap,
             last_sig,
+            indirect_last,
+            indirect_run,
             tables_gone,
             upload_blocks,
             part,
@@ -4992,6 +4998,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         census.clear();
+        *indirect_last = IndirectLast::default();
+        *indirect_run = 0;
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
@@ -11423,6 +11431,16 @@ impl State {
         if kind != DISPATCH && self.masked_out() {
             return true;
         }
+        // `VODKA_KNOCK=indirect_mesh` (diagnostic): not recorded at all, as a
+        // masked-out one. Nothing waits on a mesh dispatch but the picture.
+        if kind == MESH && crate::perf_flags::knock() == crate::perf_flags::KNOCK_INDIRECT_MESH {
+            crate::barriers::totals::add([
+                (crate::barriers::totals::IND_EXECS, 1),
+                (crate::barriers::totals::IND_MESH, 1),
+                (crate::barriers::totals::KNOCKED, 1),
+            ]);
+            return true;
+        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
@@ -11668,7 +11686,15 @@ impl State {
             let n = if count.is_some() { 3 } else { 2 };
             self.census_work(list, kind == DISPATCH, &extra[..n]);
         }
+        let seq_before = list.work_seq.load(Ordering::Relaxed);
         list.note_gpu_work();
+        self.indirect_census(
+            list,
+            seq_before,
+            (kind, sig_kind, sig_stride),
+            (bounded.as_raw() as usize, at, u64::from(max) * u64::from(exec_stride)),
+            (counter.is_some(), if parts.is_some() { u64::from(crate::indirect::SPLIT) } else { 1 }),
+        );
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -11710,6 +11736,11 @@ impl State {
             }
             self.sent.forget(true, param);
         } else {
+            // `VODKA_KNOCK=mesh_cull` (diagnostic): empty scissor rectangles
+            // around a mesh execution, the title's put back right after.
+            let cull = kind == MESH
+                && crate::perf_flags::knock() == crate::perf_flags::KNOCK_MESH_CULL
+                && knock_scissors(list, &self.scissors);
             unsafe {
                 list.list.ExecuteIndirect(
                     signature,
@@ -11719,6 +11750,9 @@ impl State {
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
+            }
+            if cull {
+                crate::draw::scissors(list, &self.scissors);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -11733,6 +11767,149 @@ impl State {
             inc_drawn();
         }
         true
+    }
+}
+
+/// `VODKA_KNOCK=mesh_cull`: as many empty scissor rectangles as the
+/// title set (`title`) on `list`; false (nothing set, counted not knocked)
+/// if it set none or more than D3D12 takes.
+fn knock_scissors(list: &HostList, title: &[RECT]) -> bool {
+    use crate::barriers::totals;
+    const MOST: usize = D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE as usize;
+    if title.is_empty() || title.len() > MOST {
+        totals::add([(totals::KNOCK_NOT_APPLIED, 1)]);
+        return false;
+    }
+    let empty = [RECT::default(); MOST];
+    scissors(list, &empty[..title.len()]);
+    totals::add([(totals::KNOCKED, 1)]);
+    true
+}
+
+/// The b35 census: an indirect execution, for the next on the list.
+#[derive(Default, Clone, Copy)]
+struct IndirectLast {
+    /// The list's id, 0: none.
+    list: u64,
+    /// The list's `work_seq` right after it was noted.
+    seq: u64,
+    /// [`State::indirect_print`].
+    print: u64,
+    /// The records' host buffer and the end of the records it read.
+    buffer: usize,
+    end: u64,
+    /// Whether it had a count buffer.
+    count: bool,
+}
+
+impl State {
+    /// The state an indirect execution of `sig` (kind, stride) runs with,
+    /// hashed: the host pipeline, root signature, heaps, root arguments,
+    /// targets and fixed-function state (and vertex and index buffers
+    /// for draws).
+    fn indirect_print(&self, compute: bool, draws: bool, sig: (u32, u32)) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        let c = usize::from(compute);
+        mix(self.host_pipeline as u64);
+        mix(self.host_roots[c] as u64);
+        mix(self.host_heaps[0] as u64);
+        mix(self.host_heaps[1] as u64);
+        mix(u64::from(sig.0) << 32 | u64::from(sig.1));
+        for had in &self.sent.had[c] {
+            mix(u64::from(had.kind));
+            mix(had.value);
+            for &w in had.words() {
+                mix(u64::from(w));
+            }
+        }
+        if !compute {
+            mix(self.targets_key);
+            mix(u64::from(self.topology));
+            for v in &self.viewports {
+                mix(u64::from(v.TopLeftX.to_bits()) << 32 | u64::from(v.TopLeftY.to_bits()));
+                mix(u64::from(v.Width.to_bits()) << 32 | u64::from(v.Height.to_bits()));
+                mix(u64::from(v.MinDepth.to_bits()) << 32 | u64::from(v.MaxDepth.to_bits()));
+            }
+            for r in &self.scissors {
+                mix((r.left as u32 as u64) << 32 | r.top as u32 as u64);
+                mix((r.right as u32 as u64) << 32 | r.bottom as u32 as u64);
+            }
+            if let Some(b) = self.blend {
+                b.iter().for_each(|x| mix(u64::from(x.to_bits())));
+            }
+            mix(self.stencil.map_or(u64::MAX, u64::from));
+            if let Some(d) = self.depth_bounds {
+                mix(u64::from(d[0].to_bits()) << 32 | u64::from(d[1].to_bits()));
+            }
+            if draws {
+                mix(self.index.address);
+                mix(u64::from(self.index.size) << 32 | u64::from(self.index.format));
+                for v in &self.vertex {
+                    mix(v.address);
+                    mix(u64::from(v.size) << 32 | u64::from(v.stride));
+                }
+            }
+        }
+        h
+    }
+
+    /// Always on (b35): counts an indirect execution of the title's `kind`
+    /// run as `sig` (kind, stride) reading `bytes` of records at `at` in
+    /// `buffer`, whether with a count, in `calls` host calls; and whether
+    /// it had the state of the one before on the list with nothing recorded
+    /// between (`seq_before`: the list's `work_seq` before it was noted).
+    fn indirect_census(
+        &mut self,
+        list: &HostList,
+        seq_before: u64,
+        (kind, sig_kind, sig_stride): (u32, u32, u32),
+        (buffer, at, bytes): (usize, u64, u64),
+        (count, calls): (bool, u64),
+    ) {
+        use crate::barriers::totals;
+        const DISPATCH: u32 = 2;
+        const MESH: u32 = 10;
+        let compute = sig_kind == DISPATCH;
+        let print = self.indirect_print(compute, !compute && sig_kind != MESH, (sig_kind, sig_stride));
+        let id = list.id();
+        let last = self.indirect_last;
+        let same = last.list == id && last.list != 0 && last.seq == seq_before && last.print == print;
+        let adjacent = same && last.buffer == buffer && last.end == at && !last.count && !count;
+        let (mut runs2, mut runs5, mut runs17) = (0, 0, 0);
+        if same {
+            self.indirect_run += 1;
+            match self.indirect_run {
+                2 => runs2 = 1,
+                5 => runs5 = 1,
+                17 => runs17 = 1,
+                _ => {}
+            }
+            if self.indirect_run > totals::IND_LONGEST.load(Ordering::Relaxed) {
+                totals::IND_LONGEST.fetch_max(self.indirect_run, Ordering::Relaxed);
+            }
+        } else {
+            self.indirect_run = 1;
+        }
+        self.indirect_last = IndirectLast {
+            list: id,
+            seq: list.work_seq.load(Ordering::Relaxed),
+            print,
+            buffer,
+            end: at.saturating_add(bytes),
+            count,
+        };
+        totals::add([
+            (totals::IND_EXECS, 1),
+            (totals::IND_EI_CALLS, calls),
+            (totals::IND_WITH_COUNT, u64::from(count)),
+            (totals::IND_MESH, u64::from(kind == MESH)),
+            (totals::IND_SAME, u64::from(same)),
+            (totals::IND_ADJACENT, u64::from(adjacent)),
+            (totals::IND_RUNS2, runs2),
+            (totals::IND_RUNS5, runs5),
+            (totals::IND_RUNS17, runs17),
+        ]);
     }
 }
 

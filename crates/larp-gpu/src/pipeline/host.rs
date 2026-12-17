@@ -1739,9 +1739,12 @@ impl HostPipeline {
             Cow::Borrowed(g.describe())
         };
         if mesh.is_some() {
+            // `VODKA_KNOCK=mesh_ps` (diagnostic): made without its pixel
+            // shader, under its own name.
+            let knock_ps = crate::perf_flags::knock() == crate::perf_flags::KNOCK_MESH_PS;
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
-                "mesh triangles",
+                if knock_ps { "mesh triangles knock-ps" } else { "mesh triangles" },
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
@@ -1749,7 +1752,8 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let ps = if knock_ps { D3D12_SHADER_BYTECODE::default() } else { code(1) };
+            let pso = match mesh_pipeline(&host.device, &root, code(0), ps, g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => return rejected("mesh", e),
             };
