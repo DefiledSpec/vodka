@@ -77,7 +77,7 @@ fn config() -> Option<&'static Config> {
             for name in asked.split('+').map(str::trim) {
                 let Some(switch) = Switch::parse(name) else {
                     tracing::warn!(
-                        "ab: VODKA_AB={asked:?}: {name:?} names no switch (restore_late, owner_boost,                          stage_cache_off, no_raise, pacer); no A/B"
+                        "ab: VODKA_AB={asked:?}: {name:?} names no switch (restore_late, owner_boost, stage_cache_off, no_raise, pacer); no A/B"
                     );
                     return None;
                 };
@@ -205,8 +205,8 @@ pub(crate) fn boundary() {
     let fps = if secs > 0.0 { frames as f64 / secs } else { 0.0 };
     let ms = if frames > 0 { us as f64 / 1e3 / frames as f64 } else { 0.0 };
     let dpf = if frames > 0 { draws as f64 / frames as f64 } else { 0.0 };
-    let (holds, held_ms) = crate::pacer::take();
     let pacer = if c.mask & Switch::Pacer.bit() != 0 {
+        let (holds, held_ms) = crate::pacer::take();
         format!(
             " | pacer holds={holds} held_ms_per_frame={:.2} change_median_ms={:.1}",
             if frames > 0 { held_ms / frames as f64 } else { 0.0 },

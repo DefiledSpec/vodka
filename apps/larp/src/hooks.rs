@@ -1686,7 +1686,7 @@ fn global_table_window_line(frames: f64) {
     });
     let f = |n: u64| if frames > 0.0 { n as f64 / frames } else { 0.0 };
     tracing::info!(
-        "global tables (window): per frame: first_binds={:.1} waits_same_block={:.2} waits_other_block={:.2}          nested={:.1} nested_busy={:.2} | per_block={}{}",
+        "global tables (window): per frame: first_binds={:.1} waits_same_block={:.2} waits_other_block={:.2} nested={:.1} nested_busy={:.2} | per_block={}{}",
         f(d[0]),
         f(d[1]),
         f(d[2]),

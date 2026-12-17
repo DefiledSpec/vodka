@@ -16639,6 +16639,7 @@ impl Meter {
         if report_now {
             self.logged = std::time::Instant::now();
             self.intervals_line();
+            crate::pacer::line();
             crate::submitahead::line(frames);
             early_sends_line(frames);
             crate::submitzones::stats::line(frames);

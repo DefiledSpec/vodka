@@ -1,10 +1,13 @@
-//! `VODKA_AB=pacer` (phase B): a present pacer without frame generation.
+//! `VODKA_PACER=1` (the whole run) or `VODKA_AB=pacer` (phase B; with
+//! `pacer` in `VODKA_AB`, it decides): a present pacer without frame
+//! generation.
 //! Right before the swap chain's `Present` (on whichever thread presents:
 //! the title's, or `larp-submit-ahead` with `VODKA_PRESENT_AHEAD`), a
 //! present that comes sooner than 0.75 x the running median of the last
 //! present-to-present intervals since the present before is held, by a
 //! plain timed sleep, until 0.75 x that median, at most
-//! `VODKA_PACER_CAP_MS` (default 10). Long frames stay as they are; only a
+//! `VODKA_PACER_CAP_MS` (default 10). The ratio is `VODKA_PACER_RATIO`
+//! (0.5-0.95, default 0.75). Long frames stay as they are; only a
 //! short one after a long one waits a little.
 //!
 //! Never while frame generation runs (it paces its own), and not for the
@@ -38,6 +41,58 @@ impl Default for Pacer {
 /// Holds and the time held (us), taken by each `ab window:` line.
 static HOLDS: AtomicU64 = AtomicU64::new(0);
 static HELD_US: AtomicU64 = AtomicU64::new(0);
+/// Presents seen, for the `pacer:` line.
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// `VODKA_PACER=1`, read once.
+fn whole_run() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VODKA_PACER").ok().is_some_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        })
+    })
+}
+
+/// Whether presents are paced now: `VODKA_AB` decides where it names
+/// `pacer`, else `VODKA_PACER`.
+#[inline]
+fn active() -> bool {
+    use crate::abflip::{Switch, names, on};
+    if names(Switch::Pacer) { on(Switch::Pacer) } else { whole_run() }
+}
+
+/// Whether the pacer can run at all this run (either switch): its
+/// start-up line, once.
+fn configured() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let by_ab = crate::abflip::names(crate::abflip::Switch::Pacer);
+        let on = by_ab || whole_run();
+        if on {
+            tracing::info!(
+                "pacer: on ({}), ratio {:.2} of the running median present interval, hold cap {:.1} ms (VODKA_PACER_RATIO, VODKA_PACER_CAP_MS); never under frame generation",
+                if by_ab { "VODKA_AB phase B" } else { "VODKA_PACER, whole run" },
+                ratio(),
+                cap().as_secs_f64() * 1e3,
+            );
+        }
+        on
+    })
+}
+
+/// `VODKA_PACER_RATIO` (0.5-0.95, default 0.75), read once.
+fn ratio() -> f64 {
+    static RATIO: OnceLock<f64> = OnceLock::new();
+    *RATIO.get_or_init(|| {
+        std::env::var("VODKA_PACER_RATIO")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(0.75, |v| v.clamp(0.5, 0.95))
+    })
+}
 
 fn cap() -> Duration {
     static CAP: OnceLock<Duration> = OnceLock::new();
@@ -70,15 +125,19 @@ impl Pacer {
     /// Right before the swap chain's `Present`. `generating`: frame
     /// generation runs (never held; the history starts over).
     pub(crate) fn before(&mut self, generating: bool) {
+        if !configured() {
+            return;
+        }
+        PRESENTS.fetch_add(1, Relaxed);
         if generating {
             self.reset();
             return;
         }
         if let Some(last) = self.last
             && self.kept >= LEAST
-            && crate::abflip::on(crate::abflip::Switch::Pacer)
+            && active()
         {
-            let target = Duration::from_micros(self.median_us() * 3 / 4);
+            let target = Duration::from_micros((self.median_us() as f64 * ratio()) as u64);
             let since = last.elapsed();
             if since < target {
                 let hold = (target - since).min(cap());
@@ -110,5 +169,25 @@ impl Pacer {
 
 /// Holds and the ms held since the last call.
 pub(crate) fn take() -> (u64, f64) {
+    PRESENTS.store(0, Relaxed);
     (HOLDS.swap(0, Relaxed), HELD_US.swap(0, Relaxed) as f64 / 1e3)
+}
+
+/// `VODKA_PACER` without `pacer` in `VODKA_AB` (whose window line has these
+/// fields): the `pacer:` line, each five-second report (after the
+/// intervals line, whose change median it repeats).
+pub(crate) fn line() {
+    if !whole_run() || crate::abflip::names(crate::abflip::Switch::Pacer) {
+        return;
+    }
+    let presents = PRESENTS.swap(0, Relaxed);
+    let (holds, held_ms) = (HOLDS.swap(0, Relaxed), HELD_US.swap(0, Relaxed) as f64 / 1e3);
+    tracing::info!(
+        "pacer: presents={presents} holds={holds} held_ms_per_frame={:.2} change_median_ms={:.1} ratio={:.2} cap_ms={:.1}{}",
+        if presents > 0 { held_ms / presents as f64 } else { 0.0 },
+        crate::host::change_median_us() as f64 / 1e3,
+        ratio(),
+        cap().as_secs_f64() * 1e3,
+        crate::abflip::tag(),
+    );
 }
