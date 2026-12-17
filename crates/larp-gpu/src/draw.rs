@@ -11709,6 +11709,9 @@ impl State {
             self.title_ops,
         );
         list.note_gpu_work();
+        if kind == DISPATCH {
+            crate::gpurank::indirect_dispatch(list);
+        }
         if kind == MESH {
             self.mesh_census(list, seqs_before, (bounded.as_raw() as usize, at, u64::from(max) * u64::from(exec_stride)));
         }

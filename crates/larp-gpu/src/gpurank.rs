@@ -57,12 +57,14 @@ pub(crate) fn on() -> bool {
 }
 
 /// Timestamps a list's recording takes at most.
-const MOST_STAMPS: u32 = 512;
+const MOST_STAMPS: u32 = 2048;
 /// Lines of the pipelines' ranking.
 const TOP: usize = 20;
 /// Lines of the lists' ranking and of the longest segments.
 const TOP_LISTS: usize = 12;
 const TOP_SEGMENTS: usize = 10;
+/// Lines of the dispatch pipelines' ranking.
+const TOP_DISPATCH: usize = 10;
 const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -76,7 +78,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Segment {
     uses: smallvec::SmallVec<[(Arc<str>, u32, u32); 4]>,
     indirect: u32,
+    /// Of the dispatches, indirect ones (b37).
+    indirect_dispatches: u32,
     barriers: u32,
+}
+
+impl Segment {
+    fn counts(&self) -> (u64, u64) {
+        self.uses.iter().fold((0, 0), |(d, c), u| (d + u64::from(u.1), c + u64::from(u.2)))
+    }
 }
 
 const UNDECIDED: u8 = 0;
@@ -213,12 +223,28 @@ pub(crate) fn used(list: &HostList, name: &Arc<str>, compute: bool) {
         }
     }
     let (draw, dispatch) = if compute { (0, 1) } else { (1, 0) };
+    // b37: a draw behind dispatches or a dispatch behind draws starts a
+    // segment (so runs of dispatches are timed apart), while places last.
+    let (draws, dispatches) = s.current.counts();
+    if ((compute && draws > 0) || (!compute && dispatches > 0)) && s.written < MOST_STAMPS - 1 && stamp(list, &mut s) {
+        let segment = std::mem::take(&mut s.current);
+        s.segments.push(segment);
+    }
     if let Some(u) = s.current.uses.iter_mut().find(|u| Arc::ptr_eq(&u.0, name) || *u.0 == **name) {
         u.1 += draw;
         u.2 += dispatch;
     } else {
         s.current.uses.push((Arc::clone(name), draw, dispatch));
     }
+}
+
+/// An indirect dispatch of the title's was recorded into `list` (b37).
+#[inline]
+pub(crate) fn indirect_dispatch(list: &HostList) {
+    if !on() || list.rank.mode.load(Relaxed) != SAMPLED {
+        return;
+    }
+    lock(&list.rank.inner).current.indirect_dispatches += 1;
 }
 
 /// An indirect execution of the title's was recorded into `list`.
@@ -367,6 +393,81 @@ struct Sums {
     capped: u64,
     bad: u64,
     since: Option<std::time::Instant>,
+    /// b37: segments by kind (dispatches only, draws only, both, neither)
+    /// over all lists, by title submission (`who` without the list's place)
+    /// and queue, and in all.
+    kinds: HashMap<(u64, bool), Kinds>,
+    all: Kinds,
+    /// Runs of dispatches with no draw between them in a list (segments
+    /// of neither between two of dispatches counted in): by dispatches,
+    /// 1, 2-4, 5-16, 17-64, 65 and more (runs, ms).
+    runs: [(u64, f64); 5],
+    longest_run: (u64, f64),
+}
+
+/// b37: time and counts of segments by kind: dispatches only, draws only,
+/// both, neither (ms, segments).
+#[derive(Default, Clone)]
+struct Kinds {
+    ms: [(f64, u64); 4],
+    draws: u64,
+    dispatches: u64,
+    indirect_dispatches: u64,
+}
+
+impl Kinds {
+    fn add(&mut self, ms: f64, s: &Segment) {
+        let (draws, dispatches) = s.counts();
+        let k = match (dispatches > 0, draws > 0) {
+            (true, false) => 0,
+            (false, true) => 1,
+            (true, true) => 2,
+            (false, false) => 3,
+        };
+        self.ms[k].0 += ms;
+        self.ms[k].1 += 1;
+        self.draws += draws;
+        self.dispatches += dispatches;
+        self.indirect_dispatches += u64::from(s.indirect_dispatches);
+    }
+
+    fn text(&self, per: impl Fn(f64) -> f64) -> String {
+        let [c, d, m, n] = &self.ms;
+        format!(
+            "dispatch-only {:.2} ms ({:.1} segs) draw {:.2} ms ({:.1}) mixed {:.2} ms ({:.1}) neither {:.2} ms ({:.1}); dispatches {:.1} (indirect {:.1}, direct {:.1}) draws {:.1}",
+            per(c.0),
+            per(c.1 as f64),
+            per(d.0),
+            per(d.1 as f64),
+            per(m.0),
+            per(m.1 as f64),
+            per(n.0),
+            per(n.1 as f64),
+            per(self.dispatches as f64),
+            per(self.indirect_dispatches as f64),
+            per(self.dispatches.saturating_sub(self.indirect_dispatches) as f64),
+            per(self.draws as f64),
+        )
+    }
+}
+
+/// Adds a finished run of `dispatches` dispatches over `ms`.
+fn add_run(sums: &mut Sums, dispatches: u64, ms: f64) {
+    if dispatches == 0 {
+        return;
+    }
+    let at = match dispatches {
+        1 => 0,
+        2..=4 => 1,
+        5..=16 => 2,
+        17..=64 => 3,
+        _ => 4,
+    };
+    sums.runs[at].0 += 1;
+    sums.runs[at].1 += ms;
+    if ms > sums.longest_run.1 {
+        sums.longest_run = (dispatches, ms);
+    }
 }
 
 static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
@@ -425,6 +526,10 @@ pub(crate) fn landed(list: &HostList) {
         sums.sampled_ms[q] += span;
         sums.sampled_lists += 1;
         sums.capped += u64::from(s.capped);
+        let submission = (who & !0xFFFF, compute);
+        // The open run of dispatches: (dispatches, ms, ms of segments of
+        // neither since its last dispatch).
+        let mut run = (0u64, 0f64, 0f64);
         for (k, segment) in s.segments[..n - 1].iter().enumerate() {
             let (a, b) = (t[k], t[k + 1]);
             if b < a {
@@ -432,6 +537,18 @@ pub(crate) fn landed(list: &HostList) {
                 continue;
             }
             let ms = (b - a) as f64 * to_ms;
+            sums.kinds.entry(submission).or_default().add(ms, segment);
+            sums.all.add(ms, segment);
+            match segment.counts() {
+                (0, 0) => run.2 += ms,
+                (0, dispatches) => {
+                    run = (run.0 + dispatches, run.1 + run.2 + ms, 0.0);
+                }
+                _ => {
+                    add_run(sums, run.0, run.1);
+                    run = (0, 0.0, 0.0);
+                }
+            }
             sums.sizes[q].add(ms);
             let list_sum = sums.lists.entry((who, compute)).or_default();
             list_sum.sum.add(ms, segment);
@@ -470,6 +587,7 @@ pub(crate) fn landed(list: &HostList) {
                 sums.longest.truncate(TOP_SEGMENTS);
             }
         }
+        add_run(sums, run.0, run.1);
     }
     drop(s);
     let now = std::time::Instant::now();
@@ -592,6 +710,58 @@ fn report(sums: Sums, secs: f64) {
             l.indirect,
             l.barriers,
             uses.join("; "),
+        ));
+    }
+    // b37: segments by kind over all lists, by title submission and in all,
+    // the runs of dispatches, and the dispatch pipelines.
+    text.push_str(&format!("\n  all lists by segment kind (per sampled frame): {}", sums.all.text(per)));
+    let run_ms: f64 = sums.runs.iter().map(|r| r.1).sum();
+    let [r1, r2, r3, r4, r5] = &sums.runs;
+    text.push_str(&format!(
+        "\n  dispatch runs (no draw between, in a list; per sampled frame): {:.2} ms in {:.1} runs; by dispatches: 1: {:.1} ({:.2} ms) 2-4: {:.1} ({:.2} ms) 5-16: {:.1} ({:.2} ms) 17-64: {:.1} ({:.2} ms) 65+: {:.1} ({:.2} ms); longest {} dispatches {:.3} ms",
+        per(run_ms),
+        per(sums.runs.iter().map(|r| r.0 as f64).sum()),
+        per(r1.0 as f64),
+        per(r1.1),
+        per(r2.0 as f64),
+        per(r2.1),
+        per(r3.0 as f64),
+        per(r3.1),
+        per(r4.0 as f64),
+        per(r4.1),
+        per(r5.0 as f64),
+        per(r5.1),
+        sums.longest_run.0,
+        sums.longest_run.1,
+    ));
+    let mut subs: Vec<(&(u64, bool), &Kinds)> = sums.kinds.iter().collect();
+    subs.sort_by_key(|(k, _)| (k.1, (k.0 >> 40) & 0xFF, (k.0 >> 16) & 0xFFFF));
+    text.push_str(&format!("\n  title submissions by segment kind ({}; per sampled frame):", subs.len()));
+    for ((sub, compute), k) in subs {
+        let name = if *sub == 0 {
+            "untagged".to_owned()
+        } else {
+            let name = crate::gpuprofile::who_name_of(*sub);
+            name.strip_suffix(" list 0").map_or(name.clone(), str::to_owned)
+        };
+        text.push_str(&format!("\n    {name} ({}): {}", queue_name(*compute), k.text(per)));
+    }
+    let mut dispatching: Vec<(&(Arc<str>, bool), &Sum)> =
+        sums.by.iter().filter(|(_, s)| s.dispatches > 0 && s.draws == 0).collect();
+    dispatching.sort_by(|a, b| b.1.ms.total_cmp(&a.1.ms));
+    let all_dispatching: f64 = dispatching.iter().map(|(_, s)| s.ms).sum();
+    text.push_str(&format!(
+        "\n  dispatch pipelines: {} pipelines {:.2} ms per sampled frame; top {TOP_DISPATCH} (ms, dispatches per frame, queue, pipeline):",
+        dispatching.len(),
+        per(all_dispatching),
+    ));
+    for (i, ((name, compute), s)) in dispatching.iter().take(TOP_DISPATCH).enumerate() {
+        text.push_str(&format!(
+            "\n    {:>2}. {:.2} ms dispatches {:.1} {} {name}",
+            i + 1,
+            per(s.ms),
+            per(s.dispatches as f64),
+            queue_name(*compute),
         ));
     }
     tracing::info!("{text}");
