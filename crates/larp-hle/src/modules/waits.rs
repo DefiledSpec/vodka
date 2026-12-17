@@ -23,6 +23,7 @@ extern "system" fn timed_Sleep(_ms: u32) {
 
 /// `Sleep(ms)` called from `caller`.
 extern "system" fn sleep_from<const TIMED: bool>(ms: u32, caller: usize) {
+    larp_gpu::lateprio::restore_pending();
     // An offset past the image's end is a caller above the title, and
     // reads as one.
     let place = runtime::main_image()
@@ -39,14 +40,106 @@ extern "system" fn sleep_from<const TIMED: bool>(ms: u32, caller: usize) {
     });
 }
 
+// `VODKA_RECORD_RESTORE_LATE` (`larp_gpu::lateprio`): the title's blocking
+// waits, passed to the host as they are, first lower a render phase's raise
+// still pending on the calling thread. Listed only with the switch on.
+
+use core::ffi::c_void;
+use windows_sys::Win32::System::Threading as host;
+
+type Handle = *mut c_void;
+
+extern "system" fn WaitForSingleObject(handle: Handle, ms: u32) -> u32 {
+    larp_gpu::lateprio::restore_pending();
+    // SAFETY: the title's own arguments, passed on.
+    unsafe { host::WaitForSingleObject(handle, ms) }
+}
+
+extern "system" fn WaitForSingleObjectEx(handle: Handle, ms: u32, alertable: i32) -> u32 {
+    larp_gpu::lateprio::restore_pending();
+    // SAFETY: the title's own arguments, passed on.
+    unsafe { host::WaitForSingleObjectEx(handle, ms, alertable) }
+}
+
+extern "system" fn WaitForMultipleObjects(count: u32, handles: *const Handle, all: i32, ms: u32) -> u32 {
+    larp_gpu::lateprio::restore_pending();
+    // SAFETY: the title's own arguments, passed on.
+    unsafe { host::WaitForMultipleObjects(count, handles, all, ms) }
+}
+
+extern "system" fn WaitForMultipleObjectsEx(
+    count: u32,
+    handles: *const Handle,
+    all: i32,
+    ms: u32,
+    alertable: i32,
+) -> u32 {
+    larp_gpu::lateprio::restore_pending();
+    // SAFETY: the title's own arguments, passed on.
+    unsafe { host::WaitForMultipleObjectsEx(count, handles, all, ms, alertable) }
+}
+
+extern "system" fn SignalObjectAndWait(signal: Handle, wait: Handle, ms: u32, alertable: i32) -> u32 {
+    larp_gpu::lateprio::restore_pending();
+    // SAFETY: the title's own arguments, passed on.
+    unsafe { host::SignalObjectAndWait(signal, wait, ms, alertable) }
+}
+
+extern "system" fn SleepEx(ms: u32, alertable: i32) -> u32 {
+    larp_gpu::lateprio::restore_pending();
+    // SAFETY: plain wait.
+    unsafe { host::SleepEx(ms, alertable) }
+}
+
+extern "system" fn SleepConditionVariableSRW(
+    cv: *mut host::CONDITION_VARIABLE,
+    lock: *mut host::SRWLOCK,
+    ms: u32,
+    flags: u32,
+) -> i32 {
+    larp_gpu::lateprio::restore_pending();
+    // SAFETY: the title's own arguments, passed on.
+    unsafe { host::SleepConditionVariableSRW(cv, lock, ms, flags) }
+}
+
+extern "system" fn SleepConditionVariableCS(
+    cv: *mut host::CONDITION_VARIABLE,
+    section: *mut host::CRITICAL_SECTION,
+    ms: u32,
+) -> i32 {
+    larp_gpu::lateprio::restore_pending();
+    // SAFETY: the title's own arguments, passed on.
+    unsafe { host::SleepConditionVariableCS(cv, section, ms) }
+}
+
+extern "system" fn WaitOnAddress(address: *const c_void, compare: *const c_void, size: usize, ms: u32) -> i32 {
+    larp_gpu::lateprio::restore_pending();
+    // SAFETY: the title's own arguments, passed on.
+    unsafe { host::WaitOnAddress(address, compare, size, ms) }
+}
+
 pub(crate) fn module() -> HleModule {
     let mut export = hle_export!(Sleep);
     if workers::timing_enabled() {
         export.address = timed_Sleep as *const () as usize;
     }
+    let mut exports = vec![export];
+    if larp_gpu::lateprio::enabled() {
+        exports.extend([
+            hle_export!(WaitForSingleObject),
+            hle_export!(WaitForSingleObjectEx),
+            hle_export!(WaitForMultipleObjects),
+            hle_export!(WaitForMultipleObjectsEx),
+            hle_export!(SignalObjectAndWait),
+            hle_export!(SleepEx),
+            hle_export!(SleepConditionVariableSRW),
+            hle_export!(SleepConditionVariableCS),
+            hle_export!(WaitOnAddress),
+        ]);
+    }
     HleModule {
         name: "waits",
         dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-synch-*"],
-        exports: vec![export],
+        exports,
     }
 }

@@ -854,10 +854,15 @@ fn duplicate_current_thread_handle() -> usize {
 
 #[cfg(windows)]
 fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
+    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    set_thread_priority_level(handle, is_self, level)
+}
+
+#[cfg(windows)]
+fn set_thread_priority_level(handle: usize, is_self: bool, level: i32) -> bool {
     use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
-    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     let target: HANDLE = if handle != 0 {
         handle as HANDLE
     } else if is_self {
@@ -866,7 +871,6 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
     } else {
         return false;
     };
-    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
     // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
     let ok = unsafe { SetThreadPriority(target, level) != 0 };
     // A priority kept by `crate::threadprio` for that thread is asked again.
@@ -877,6 +881,75 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
 #[cfg(not(windows))]
 fn set_thread_priority_os(_handle: usize, _is_self: bool, _above_normal: bool) -> bool {
     false
+}
+
+#[cfg(not(windows))]
+fn set_thread_priority_level(_handle: usize, _is_self: bool, _level: i32) -> bool {
+    false
+}
+
+/// `THREAD_PRIORITY_HIGHEST` / `THREAD_PRIORITY_ABOVE_NORMAL`.
+const PRIORITY_HIGHEST: i32 = 2;
+const PRIORITY_ABOVE_NORMAL: i32 = 1;
+
+/// `VODKA_THIN_OWNER_BOOST`: owners raised to HIGHEST, the time they were
+/// there (us), and who lowered them.
+static OWNER_HIGHEST: AtomicU64 = AtomicU64::new(0);
+static OWNER_HIGHEST_US: AtomicU64 = AtomicU64::new(0);
+static OWNER_LOWERED_WAIT_END: AtomicU64 = AtomicU64::new(0);
+static OWNER_LOWERED_BY_WORKER: AtomicU64 = AtomicU64::new(0);
+static OWNER_WAITS: AtomicU64 = AtomicU64::new(0);
+
+fn owner_highest_on() -> bool {
+    crate::perf_flags::thin_owner_boost() && priority_mode() == PriorityMode::Demand
+}
+
+fn note_highest_ended(since: std::time::Instant, by_worker: bool) {
+    OWNER_HIGHEST_US.fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+    if by_worker {
+        OWNER_LOWERED_BY_WORKER.fetch_add(1, Relaxed);
+    } else {
+        OWNER_LOWERED_WAIT_END.fetch_add(1, Relaxed);
+    }
+}
+
+/// The `thin owner boost:` line, about every five seconds of frames.
+pub(crate) fn owner_boost_line(frames: f64) {
+    if !crate::perf_flags::thin_owner_boost() {
+        return;
+    }
+    static SINCE: Mutex<Option<(std::time::Instant, f64)>> = Mutex::new(None);
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some((then, counted)) = *since else {
+        *since = Some((now, 0.0));
+        for c in [&OWNER_HIGHEST, &OWNER_HIGHEST_US, &OWNER_LOWERED_WAIT_END, &OWNER_LOWERED_BY_WORKER, &OWNER_WAITS] {
+            c.store(0, Relaxed);
+        }
+        return;
+    };
+    let counted = counted + frames;
+    let secs = now.duration_since(then).as_secs_f64();
+    if secs < 4.5 {
+        *since = Some((then, counted));
+        return;
+    }
+    *since = Some((now, 0.0));
+    drop(since);
+    let f = |c: &AtomicU64| {
+        let n = c.swap(0, Relaxed);
+        if counted > 0.0 { n as f64 / counted } else { 0.0 }
+    };
+    let boosts = f(&OWNER_HIGHEST);
+    let ms = f(&OWNER_HIGHEST_US) / 1000.0;
+    let at_end = f(&OWNER_LOWERED_WAIT_END);
+    let by_worker = f(&OWNER_LOWERED_BY_WORKER);
+    let waits = f(&OWNER_WAITS);
+    tracing::info!(
+        "thin owner boost: secs={secs:.1} frames={counted:.0} per frame: waits={waits:.1} boosts_to_highest={boosts:.1} \
+         boosted_ms={ms:.2} lowered: at_wait_end={at_end:.1} by_worker={by_worker:.1} | mode={}",
+        priority_mode().label(),
+    );
 }
 
 pub(crate) struct WorkerRegistration<'a>(&'a WorkerSlot);
@@ -897,6 +970,9 @@ impl Drop for WorkerRegistration<'_> {
 struct WorkerCtrl {
     handle: usize,
     boosted: bool,
+    /// `VODKA_THIN_OWNER_BOOST`: raised to HIGHEST as the owner of this
+    /// epoch's recording, since then.
+    highest: Option<(u64, std::time::Instant)>,
 }
 
 /// Per-worker priority-inheritance slot.
@@ -909,6 +985,7 @@ struct WorkerCtrl {
 pub(crate) struct WorkerSlot {
     epoch: AtomicU64,
     boosted: AtomicBool,
+    highest: AtomicBool,
     ctrl: Mutex<WorkerCtrl>,
 }
 
@@ -917,7 +994,8 @@ impl WorkerSlot {
         Self {
             epoch: AtomicU64::new(0),
             boosted: AtomicBool::new(false),
-            ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false }),
+            highest: AtomicBool::new(false),
+            ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false, highest: None }),
         }
     }
 
@@ -989,6 +1067,54 @@ impl WorkerSlot {
         }
     }
 
+    /// `VODKA_THIN_OWNER_BOOST`: a worker already boosted while it owns
+    /// epoch `ep` goes on to HIGHEST. Whether it is there now.
+    fn raise_highest(&self, ep: u64) -> bool {
+        if ep & 1 == 0 || !self.boosted.load(Acquire) || self.epoch.load(Acquire) != ep {
+            return false;
+        }
+        let mut ctrl = held(&self.ctrl);
+        if !ctrl.boosted || ctrl.handle == 0 || self.epoch.load(SeqCst) != ep {
+            return false;
+        }
+        match ctrl.highest {
+            Some((at, _)) if at == ep => {}
+            // Still there from an earlier recording of the same wait.
+            Some((_, since)) => ctrl.highest = Some((ep, since)),
+            None => {
+                if !set_thread_priority_level(ctrl.handle, false, PRIORITY_HIGHEST) {
+                    return false;
+                }
+                ctrl.highest = Some((ep, std::time::Instant::now()));
+                self.highest.store(true, Release);
+                OWNER_HIGHEST.fetch_add(1, Relaxed);
+            }
+        }
+        true
+    }
+
+    /// Back from HIGHEST to ABOVE_NORMAL (still boosted), unless raised for
+    /// epoch `keep`.
+    fn lower_highest(&self, keep: Option<u64>, is_self: bool) {
+        if !self.highest.load(Acquire) {
+            return;
+        }
+        let mut ctrl = held(&self.ctrl);
+        let Some((ep, since)) = ctrl.highest else {
+            return;
+        };
+        if keep == Some(ep) {
+            return;
+        }
+        let lowered = set_thread_priority_level(ctrl.handle, is_self, PRIORITY_ABOVE_NORMAL)
+            || (is_self && ctrl.handle != 0 && set_thread_priority_level(0, true, PRIORITY_ABOVE_NORMAL));
+        if lowered {
+            ctrl.highest = None;
+            self.highest.store(false, Release);
+            note_highest_ended(since, is_self);
+        }
+    }
+
     fn ensure_normal(&self) -> bool {
         self.ensure_normal_with(|handle, own, above| {
             if !set_thread_priority_os(handle, own, above) {
@@ -1032,6 +1158,10 @@ impl WorkerSlot {
         }
         ctrl.boosted = false;
         self.boosted.store(false, Release);
+        if let Some((_, since)) = ctrl.highest.take() {
+            self.highest.store(false, Release);
+            note_highest_ended(since, true);
+        }
         true
     }
 }
@@ -1126,6 +1256,14 @@ fn reserve_boost(count: &AtomicUsize, limit: usize, apply: impl FnOnce() -> bool
 
 fn should_demote(required: bool, waiting: bool) -> bool {
     !required && !waiting
+}
+
+/// `VODKA_THIN_OWNER_BOOST`: the worker translating `rec` goes to HIGHEST
+/// (after the usual boost). Its slot, where it is there.
+fn raise_owner_highest(rec: &Recording, blocked: bool) -> Option<usize> {
+    boost_owner(rec, blocked);
+    let (slot, ep) = unpack_owner(rec.owner.load(Acquire))?;
+    WORKER_SLOTS[slot].raise_highest(ep).then_some(slot)
 }
 
 fn boost_owner(rec: &Recording, blocked: bool) {
@@ -1416,6 +1554,10 @@ impl Recording {
                 token,
             }
         });
+        if demand_prio && let Some((s, ep)) = active_epoch {
+            // A raise to HIGHEST was for the recording it was made for.
+            WORKER_SLOTS[s].lower_highest(Some(ep), true);
+        }
         if demand_prio
             && let Some((s, ep)) = active_epoch
             && self.required.load(Acquire)
@@ -1879,6 +2021,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let prioritize = early_priority();
     let by_size = largest_first();
     let demand_boost = priority_mode() == PriorityMode::Demand;
+    let owner_highest = demand_boost && owner_highest_on();
+    let mut raised: Vec<usize> = Vec::new();
     let mut priority = None;
     let mut inline_us = 0u64;
     let mut sleep_us = 0u64;
@@ -1977,7 +2121,18 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 // `SUBMITTING == 0`); skip re-locking `READY` unless a wait times out.
                 check_ready = false;
             }
-            if demand_boost {
+            if owner_highest {
+                // The wait below blocks this thread: every owner of the
+                // batch's unfinished lists runs at HIGHEST until it ends.
+                OWNER_WAITS.fetch_add(1, Relaxed);
+                for (i, rec) in pending.iter().enumerate() {
+                    if let Some(slot) = raise_owner_highest(rec, i == 0)
+                        && !raised.contains(&slot)
+                    {
+                        raised.push(slot);
+                    }
+                }
+            } else if demand_boost {
                 for rec in &pending {
                     boost_owner(rec, false);
                 }
@@ -1998,6 +2153,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 }
             }
         }
+    }
+    for slot in raised {
+        WORKER_SLOTS[slot].lower_highest(None, false);
     }
     drop(priority);
     let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {

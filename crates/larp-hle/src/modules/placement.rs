@@ -967,7 +967,42 @@ pub fn with_recording_priority<T>(record: impl FnOnce() -> T) -> T {
     if larp_gpu::threadprio::held(recording_target(cap)) {
         return record();
     }
+    if larp_gpu::lateprio::enabled() {
+        return record_restoring_late(cap, record);
+    }
     record_at_priority(cap, larp_gpu::threadprio::current, larp_gpu::threadprio::set, record)
+}
+
+/// [`record_at_priority`] under `VODKA_RECORD_RESTORE_LATE`
+/// (`larp_gpu::lateprio`): the raise is left pending as the phase returns,
+/// and lowered as the thread next blocks in a title wait (`waits`), or taken
+/// over by the thread's next phase. The same rule as the eager restore: only
+/// a thread still at the raised level is lowered.
+fn record_restoring_late<T>(cap: Option<i32>, record: impl FnOnce() -> T) -> T {
+    use larp_gpu::{lateprio, threadprio};
+    let target = recording_target(cap);
+    let before = match lateprio::carry(target) {
+        Some(before) => before,
+        None => {
+            let before = threadprio::current();
+            // GetThreadPriority returns i32::MAX on failure, which also skips the raise.
+            if before >= target || !threadprio::set(target) {
+                return record();
+            }
+            before
+        }
+    };
+    if !lateprio::may_defer() {
+        return record_at_priority_raised(before, target, threadprio::current, threadprio::set, record);
+    }
+    struct Defer(i32, i32);
+    impl Drop for Defer {
+        fn drop(&mut self) {
+            larp_gpu::lateprio::defer(self.0, self.1);
+        }
+    }
+    let _defer = Defer(before, target);
+    record()
 }
 
 fn record_at_priority<T>(
@@ -982,6 +1017,18 @@ fn record_at_priority<T>(
     if before >= target || !set(target) {
         return record();
     }
+    record_at_priority_raised(before, target, get, set, record)
+}
+
+/// The phase `record` on a thread raised from `before` to `target`, lowered
+/// back as it returns if still at `target`.
+fn record_at_priority_raised<T>(
+    before: i32,
+    target: i32,
+    get: impl Fn() -> i32,
+    set: impl Fn(i32) -> bool,
+    record: impl FnOnce() -> T,
+) -> T {
     struct Restore<F: Fn()>(F);
     impl<F: Fn()> Drop for Restore<F> {
         fn drop(&mut self) {

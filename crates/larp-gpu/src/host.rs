@@ -16552,6 +16552,8 @@ impl Meter {
         // as the `heap pass:` line below.
         crate::barriers::totals::line(frames);
         crate::drawstats::line(frames);
+        crate::lateprio::line(frames);
+        crate::list::thin_owner_boost_line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
         presents_ahead_line();

@@ -110,6 +110,8 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     HEAP_PREPASS,
     SUBMIT_STATS,
     HEAP_PASS_LEAN,
+    RECORD_RESTORE_LATE,
+    THIN_OWNER_BOOST,
 ];
 
 const HEAP_PASS_LEAN: &str = "VODKA_HEAP_PASS_LEAN";
@@ -658,6 +660,37 @@ pub(crate) fn mesh_epoch_check() -> bool {
     *ON.get_or_init(|| {
         let on = opt_in(std::env::var(MESH_EPOCH_CHECK).ok().as_deref());
         tracing::info!(on, "perf: DIAGNOSTIC check of the mesh epoch rule ({MESH_EPOCH_CHECK})");
+        on
+    })
+}
+
+const RECORD_RESTORE_LATE: &str = "VODKA_RECORD_RESTORE_LATE";
+
+/// `VODKA_RECORD_RESTORE_LATE=1` (default off): a render phase's priority
+/// raise is lowered as the thread next blocks in a title wait, or taken over
+/// by its next phase, not as the phase returns (`crate::lateprio`). Read once.
+#[inline]
+pub(crate) fn record_restore_late() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(RECORD_RESTORE_LATE).ok().as_deref());
+        tracing::info!(on, "perf: recording priority restored at the next block ({RECORD_RESTORE_LATE})");
+        on
+    })
+}
+
+const THIN_OWNER_BOOST: &str = "VODKA_THIN_OWNER_BOOST";
+
+/// `VODKA_THIN_OWNER_BOOST=1` (default off): while the submitting thread
+/// waits in `crate::list::thin::submitted`, the translators of the waited
+/// batch are raised to `THREAD_PRIORITY_HIGHEST`, not `ABOVE_NORMAL`
+/// (Demand priority mode only). Read once.
+#[inline]
+pub(crate) fn thin_owner_boost() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(THIN_OWNER_BOOST).ok().as_deref());
+        tracing::info!(on, "perf: thin-wait owners raised to HIGHEST ({THIN_OWNER_BOOST})");
         on
     })
 }
