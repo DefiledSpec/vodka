@@ -948,6 +948,9 @@ fn reader() {
     let mut state = Reader { queues: HashMap::default(), ends: HashMap::default(), consumers: HashMap::default() };
     let mut calibrated = std::time::Instant::now();
     let mut reported = std::time::Instant::now();
+    // Under `VODKA_AB`: a report as each five-second window ends, tagged
+    // with that window's phase.
+    let mut window = 0u64;
     FRAMES.store(0, Relaxed);
     loop {
         std::thread::sleep(READ_EVERY);
@@ -975,7 +978,18 @@ fn reader() {
             };
             state.add(*at, name, hz, clock, done);
         }
-        if reported.elapsed() >= REPORT_EVERY {
+        let ab = if crate::abflip::active() {
+            match crate::abflip::ended() {
+                Some((n, tag)) if n != window => {
+                    window = n;
+                    Some(tag)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if ab.is_some() || (!crate::abflip::active() && reported.elapsed() >= REPORT_EVERY) {
             let secs = reported.elapsed().as_secs_f64();
             reported = std::time::Instant::now();
             let untimed: Vec<(&'static str, [u64; 2])> =
@@ -988,7 +1002,12 @@ fn reader() {
                 (r.name, r.hz)
             }).collect();
             let frames = FRAMES.swap(0, Relaxed);
-            let text = state.report(secs, frames, &untimed, &hz);
+            let mut text = state.report(secs, frames, &untimed, &hz);
+            if let Some(tag) = ab {
+                text = text.replacen("(VODKA_GPU_PROFILE):", &format!("(VODKA_GPU_PROFILE){tag}:"), 1);
+                text = text.replace("\n  queue graphics: busy", &format!("\n  queue graphics{tag}: busy"));
+                text.push_str(tag);
+            }
             tracing::info!("{text}");
         }
     }

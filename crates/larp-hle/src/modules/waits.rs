@@ -124,7 +124,7 @@ pub(crate) fn module() -> HleModule {
         export.address = timed_Sleep as *const () as usize;
     }
     let mut exports = vec![export];
-    if larp_gpu::lateprio::enabled() {
+    if larp_gpu::lateprio::installed() {
         exports.extend([
             hle_export!(WaitForSingleObject),
             hle_export!(WaitForSingleObjectEx),

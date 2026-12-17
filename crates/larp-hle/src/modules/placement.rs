@@ -970,6 +970,9 @@ pub fn with_recording_priority<T>(record: impl FnOnce() -> T) -> T {
     if larp_gpu::lateprio::enabled() {
         return record_restoring_late(cap, record);
     }
+    if larp_gpu::lateprio::installed() {
+        larp_gpu::lateprio::flush_pending();
+    }
     record_at_priority(cap, larp_gpu::threadprio::current, larp_gpu::threadprio::set, record)
 }
 

@@ -3904,7 +3904,8 @@ pub(crate) fn heap_pass_line() {
         return;
     };
     let secs = now.duration_since(then).as_secs_f64();
-    if secs < 9.5 {
+    // Under `VODKA_AB` every five-second window has its own line.
+    if secs < 9.5 && !crate::abflip::active() {
         return;
     }
     *since = Some(now);
@@ -3936,7 +3937,7 @@ pub(crate) fn heap_pass_line() {
          wait_ms_sum={:.1} wait_ms_max={:.2} nowait_skips={went_on} nowait={} look_ms_avg={:.2} queue_ms_avg={:.2} \
          looked_avg={:.0} wait_ms_per_pass={:.2} thin_calls={thin_calls} thin_ms_sum={:.1} thin_ms_per_pass={:.2} \
          thin_ms_max={:.2} prepass_ms={} prepasses={pre} prepass_ms_sum={:.1} prepass_ms_max={:.2} \
-         prepass_looked_avg={:.0} prepass_busy={pre_busy} lean={} hold_ms_avg={:.2} boosts={boosts}",
+         prepass_looked_avg={:.0} prepass_busy={pre_busy} lean={} hold_ms_avg={:.2} boosts={boosts}{}",
         ms(pass_us),
         per(pass_us, passes) / 1e3,
         ms(pass_max),
@@ -3956,6 +3957,7 @@ pub(crate) fn heap_pass_line() {
         per(pre_looked, pre),
         u8::from(crate::perf_flags::heap_pass_lean()),
         per(hold_us, passes) / 1e3,
+        crate::abflip::tag(),
     );
 }
 

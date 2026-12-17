@@ -901,7 +901,16 @@ static OWNER_LOWERED_BY_WORKER: AtomicU64 = AtomicU64::new(0);
 static OWNER_WAITS: AtomicU64 = AtomicU64::new(0);
 
 fn owner_highest_on() -> bool {
-    crate::perf_flags::thin_owner_boost() && priority_mode() == PriorityMode::Demand
+    (crate::perf_flags::thin_owner_boost() || crate::abflip::on(crate::abflip::Switch::OwnerBoost))
+        && priority_mode() == PriorityMode::Demand
+}
+
+/// Phase A again under `VODKA_AB=owner_boost`: every owner at HIGHEST goes
+/// back to ABOVE_NORMAL, as at a wait's end.
+pub(crate) fn lower_all_highest() {
+    for slot in &WORKER_SLOTS {
+        slot.lower_highest(None, false);
+    }
 }
 
 fn note_highest_ended(since: std::time::Instant, by_worker: bool) {
@@ -915,7 +924,7 @@ fn note_highest_ended(since: std::time::Instant, by_worker: bool) {
 
 /// The `thin owner boost:` line, about every five seconds of frames.
 pub(crate) fn owner_boost_line(frames: f64) {
-    if !crate::perf_flags::thin_owner_boost() {
+    if !crate::perf_flags::thin_owner_boost() && !crate::abflip::names(crate::abflip::Switch::OwnerBoost) {
         return;
     }
     static SINCE: Mutex<Option<(std::time::Instant, f64)>> = Mutex::new(None);
@@ -930,7 +939,7 @@ pub(crate) fn owner_boost_line(frames: f64) {
     };
     let counted = counted + frames;
     let secs = now.duration_since(then).as_secs_f64();
-    if secs < 4.5 {
+    if !crate::abflip::due(secs, 4.5) {
         *since = Some((then, counted));
         return;
     }
@@ -947,8 +956,9 @@ pub(crate) fn owner_boost_line(frames: f64) {
     let waits = f(&OWNER_WAITS);
     tracing::info!(
         "thin owner boost: secs={secs:.1} frames={counted:.0} per frame: waits={waits:.1} boosts_to_highest={boosts:.1} \
-         boosted_ms={ms:.2} lowered: at_wait_end={at_end:.1} by_worker={by_worker:.1} | mode={}",
+         boosted_ms={ms:.2} lowered: at_wait_end={at_end:.1} by_worker={by_worker:.1} | mode={}{}",
         priority_mode().label(),
+        crate::abflip::tag(),
     );
 }
 

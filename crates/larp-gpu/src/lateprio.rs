@@ -22,9 +22,30 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-/// [`crate::perf_flags::record_restore_late`].
+/// Whether phases leave their restore pending now:
+/// [`crate::perf_flags::record_restore_late`], or phase B of
+/// `VODKA_AB=restore_late` (`crate::abflip`).
+#[inline]
 pub fn enabled() -> bool {
-    crate::perf_flags::record_restore_late()
+    crate::perf_flags::record_restore_late() || crate::abflip::on(crate::abflip::Switch::RestoreLate)
+}
+
+/// Whether the title wait hooks are installed: the switch, or
+/// `VODKA_AB=restore_late` in either phase. A restore left pending is made at
+/// the next block in phase A too.
+pub fn installed() -> bool {
+    crate::perf_flags::record_restore_late() || crate::abflip::names(crate::abflip::Switch::RestoreLate)
+}
+
+/// A phase about to raise and restore at once (phase A of
+/// `VODKA_AB=restore_late`): a restore still pending from a phase of B is
+/// made first, as at a next entry.
+pub fn flush_pending() {
+    if let Some(p) = PENDING.take() {
+        held_for(p.since);
+        let counter = if restore(p.before, p.target) { ENTRY_RESTORE } else { DROPPED };
+        TOTAL[counter].fetch_add(1, Relaxed);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -137,7 +158,7 @@ pub fn carry(target: i32) -> Option<i32> {
 
 /// The `record restore late:` line, about every five seconds of frames.
 pub(crate) fn line(frames: f64) {
-    if !enabled() {
+    if !installed() {
         return;
     }
     static SINCE: std::sync::Mutex<Option<(Instant, f64)>> = std::sync::Mutex::new(None);
@@ -150,7 +171,7 @@ pub(crate) fn line(frames: f64) {
     };
     let counted = counted + frames;
     let secs = now.duration_since(then).as_secs_f64();
-    if secs < 4.5 {
+    if !crate::abflip::due(secs, 4.5) {
         *since = Some((then, counted));
         return;
     }
@@ -162,7 +183,7 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "record restore late: secs={secs:.1} frames={counted:.0} per frame: lazy_at_block={:.1} at_next_entry: carried={:.1} restored={:.1} \
          dropped_moved={:.1} fallback_immediate={:.1} long_held(>={}us)={:.2} | held after phase: avg={avg:.0}us max={}us \
-         sum={:.2}ms/f | hooks_seen={}",
+         sum={:.2}ms/f | hooks_seen={}{}",
         f(c[LAZY]),
         f(c[CARRIED]),
         f(c[ENTRY_RESTORE]),
@@ -173,5 +194,6 @@ pub(crate) fn line(frames: f64) {
         c[HELD_MAX],
         f(c[HELD_US]) / 1000.0,
         HOOKED.load(Relaxed),
+        crate::abflip::tag(),
     );
 }

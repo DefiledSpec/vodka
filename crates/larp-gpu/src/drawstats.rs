@@ -117,7 +117,7 @@ pub(crate) fn line(frames: f64) {
     };
     let counted = counted + frames;
     let secs = now.duration_since(then).as_secs_f64();
-    if secs < 4.5 {
+    if !crate::abflip::due(secs, 4.5) {
         *since = Some((then, counted));
         return;
     }
@@ -164,6 +164,7 @@ pub(crate) fn line(frames: f64) {
             f(BUNDLE_VIEWS),
         ));
     }
+    text.push_str(crate::abflip::tag());
     tracing::info!("{text}");
     if crate::perf_flags::mesh_epoch_check() {
         tracing::info!(
