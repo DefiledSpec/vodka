@@ -112,6 +112,7 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     HEAP_PASS_LEAN,
     RECORD_RESTORE_LATE,
     THIN_OWNER_BOOST,
+    GEOM_TILE_HEAPS,
 ];
 
 const HEAP_PASS_LEAN: &str = "VODKA_HEAP_PASS_LEAN";
@@ -691,6 +692,22 @@ pub(crate) fn thin_owner_boost() -> bool {
     *ON.get_or_init(|| {
         let on = opt_in(std::env::var(THIN_OWNER_BOOST).ok().as_deref());
         tracing::info!(on, "perf: thin-wait owners raised to HIGHEST ({THIN_OWNER_BOOST})");
+        on
+    })
+}
+
+const GEOM_TILE_HEAPS: &str = "VODKA_GEOM_TILE_HEAPS";
+
+/// `VODKA_GEOM_TILE_HEAPS=1` (default off): the geometry's sparse tiles
+/// (`crate::sparse`, `Class::Geometry`) come from the small fixed heaps the
+/// ray tracing tiles use (`crate::heaps::Kind::CardTilesFixed`), not the
+/// card's buffer heaps, so those can empty and go back. Read once.
+#[inline]
+pub(crate) fn geom_tile_heaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(GEOM_TILE_HEAPS).ok().as_deref());
+        tracing::info!(on, "perf: geometry sparse tiles in small fixed heaps ({GEOM_TILE_HEAPS})");
         on
     })
 }

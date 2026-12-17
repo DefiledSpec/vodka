@@ -1254,6 +1254,14 @@ fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
         Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP => {
             Kind::CardTilesFixed
         }
+        // `VODKA_GEOM_TILE_HEAPS`: the geometry's sparse tiles as well.
+        Kind::Card
+            if matches!(pool, crate::hostmem::Pool::Geometry)
+                && len <= FIXED_TILE_HEAP
+                && crate::perf_flags::geom_tile_heaps() =>
+        {
+            Kind::CardTilesFixed
+        }
         kind => kind,
     }
 }

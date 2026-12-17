@@ -6,8 +6,12 @@
 //! start (`restore_late`'s wait hooks) is installed whenever `VODKA_AB`
 //! names it; only the behaviour flips.
 //!
-//! Switches: `restore_late` (`VODKA_RECORD_RESTORE_LATE`, `crate::lateprio`)
-//! and `owner_boost` (`VODKA_THIN_OWNER_BOOST`, `crate::list::thin`).
+//! Switches: `restore_late` (`VODKA_RECORD_RESTORE_LATE`, `crate::lateprio`),
+//! `owner_boost` (`VODKA_THIN_OWNER_BOOST`, `crate::list::thin`),
+//! `stage_cache_off` (the promoted-stage cache off, `crate::draw`) and
+//! `no_raise` (no render-phase or subrender priority raise), `pacer`
+//! (`crate::pacer`, a present pacer without frame generation). A `+`-joined
+//! list (`stage_cache_off+no_raise`) flips together.
 //!
 //! Lines of a report window carry ` ab=A` / ` ab=B` ([`tag`]); each flip
 //! says `ab flip: now B (restore_late) window=N`.
@@ -19,19 +23,44 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 pub enum Switch {
     RestoreLate,
     OwnerBoost,
+    StageCacheOff,
+    NoRaise,
+    Pacer,
 }
 
 impl Switch {
+    const ALL: [Switch; 5] = [Self::RestoreLate, Self::OwnerBoost, Self::StageCacheOff, Self::NoRaise, Self::Pacer];
+
+    fn bit(self) -> u8 {
+        1 << self as u8
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::RestoreLate => "restore_late",
             Self::OwnerBoost => "owner_boost",
+            Self::StageCacheOff => "stage_cache_off",
+            Self::NoRaise => "no_raise",
+            Self::Pacer => "pacer",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "restore_late" | "restore-late" | "record_restore_late" => Some(Self::RestoreLate),
+            "owner_boost" | "owner-boost" | "thin_owner_boost" => Some(Self::OwnerBoost),
+            "stage_cache_off" | "stage-cache-off" => Some(Self::StageCacheOff),
+            "no_raise" | "no-raise" => Some(Self::NoRaise),
+            "pacer" => Some(Self::Pacer),
+            _ => None,
         }
     }
 }
 
 struct Config {
-    switch: Switch,
+    /// [`Switch::bit`]s of the switches named.
+    mask: u8,
+    label: String,
     /// Report windows per phase.
     every: u64,
 }
@@ -40,16 +69,26 @@ fn config() -> Option<&'static Config> {
     static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let asked = std::env::var("VODKA_AB").ok()?;
-            let switch = match asked.trim().to_ascii_lowercase().as_str() {
-                "restore_late" | "restore-late" | "record_restore_late" => Switch::RestoreLate,
-                "owner_boost" | "owner-boost" | "thin_owner_boost" => Switch::OwnerBoost,
-                "" | "0" | "off" => return None,
-                other => {
-                    tracing::warn!("ab: VODKA_AB={other:?} names no switch (restore_late, owner_boost); no A/B");
+            let asked = std::env::var("VODKA_AB").ok()?.trim().to_ascii_lowercase();
+            if matches!(asked.as_str(), "" | "0" | "off") {
+                return None;
+            }
+            let mut mask = 0u8;
+            for name in asked.split('+').map(str::trim) {
+                let Some(switch) = Switch::parse(name) else {
+                    tracing::warn!(
+                        "ab: VODKA_AB={asked:?}: {name:?} names no switch (restore_late, owner_boost,                          stage_cache_off, no_raise, pacer); no A/B"
+                    );
                     return None;
-                }
-            };
+                };
+                mask |= switch.bit();
+            }
+            let label = Switch::ALL
+                .iter()
+                .filter(|s| mask & s.bit() != 0)
+                .map(|s| s.label())
+                .collect::<Vec<_>>()
+                .join("+");
             let flip = std::env::var("VODKA_AB_FLIP")
                 .ok()
                 .and_then(|v| v.trim().parse::<f64>().ok())
@@ -57,11 +96,10 @@ fn config() -> Option<&'static Config> {
                 .unwrap_or(20.0);
             let every = ((flip / 5.0).round() as u64).max(1);
             tracing::info!(
-                "ab: VODKA_AB={} flips every {every} report windows (~{} s), starting at A (off)",
-                switch.label(),
+                "ab: VODKA_AB={label} flips every {every} report windows (~{} s), starting at A (off)",
                 every * 5
             );
-            Some(Config { switch, every })
+            Some(Config { mask, label, every })
         })
         .as_ref()
 }
@@ -76,7 +114,24 @@ static ENDED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `VODKA_AB` names `switch` (its start-up parts are installed).
 pub fn names(switch: Switch) -> bool {
-    config().is_some_and(|c| c.switch == switch)
+    config().is_some_and(|c| c.mask & switch.bit() != 0)
+}
+
+/// Flips so far: a cache kept while its switch was on can tell it was off
+/// in between.
+pub fn flips() -> u64 {
+    FLIPS.load(Relaxed)
+}
+
+static FLIPS: AtomicU64 = AtomicU64::new(0);
+
+/// Lines kept outside this crate, said at each window's end (before the
+/// flip, so [`tag`] is that window's), with the window's frames.
+static WINDOW_LINES: std::sync::Mutex<Vec<fn(f64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Says `line` at each report window's end under A/B.
+pub fn on_window(line: fn(f64)) {
+    WINDOW_LINES.lock().unwrap_or_else(|e| e.into_inner()).push(line);
 }
 
 /// Whether `VODKA_AB` names `switch` and the phase is B now.
@@ -150,24 +205,39 @@ pub(crate) fn boundary() {
     let fps = if secs > 0.0 { frames as f64 / secs } else { 0.0 };
     let ms = if frames > 0 { us as f64 / 1e3 / frames as f64 } else { 0.0 };
     let dpf = if frames > 0 { draws as f64 / frames as f64 } else { 0.0 };
+    let (holds, held_ms) = crate::pacer::take();
+    let pacer = if c.mask & Switch::Pacer.bit() != 0 {
+        format!(
+            " | pacer holds={holds} held_ms_per_frame={:.2} change_median_ms={:.1}",
+            if frames > 0 { held_ms / frames as f64 } else { 0.0 },
+            crate::host::change_median_us() as f64 / 1e3,
+        )
+    } else {
+        String::new()
+    };
     tracing::info!(
-        "ab window: {n} ({}) secs={secs:.1} frames={frames} {fps:.1} fps {ms:.1} ms/frame {dpf:.0} draws/frame ab={}",
-        c.switch.label(),
+        "ab window: {n} ({}) secs={secs:.1} frames={frames} {fps:.1} fps {ms:.1} ms/frame {dpf:.0} draws/frame{pacer} ab={}",
+        c.label,
         if b { "B" } else { "A" },
     );
+    let lines = WINDOW_LINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for line in lines {
+        line(frames as f64);
+    }
     if n % c.every != 0 {
         return;
     }
     let now_b = !b;
     PHASE_B.store(now_b, Relaxed);
-    if !now_b && c.switch == Switch::OwnerBoost {
+    FLIPS.fetch_add(1, Relaxed);
+    if !now_b && c.mask & Switch::OwnerBoost.bit() != 0 {
         // As at a wait's end: owners at HIGHEST go back to ABOVE_NORMAL.
         crate::list::thin_lower_all_highest();
     }
     tracing::info!(
         "ab flip: now {} ({}) window={}",
         if now_b { "B" } else { "A" },
-        c.switch.label(),
+        c.label,
         n + 1
     );
 }

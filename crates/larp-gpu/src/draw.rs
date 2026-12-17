@@ -1552,6 +1552,9 @@ struct PromotedStageCache {
     /// counter `misses_after_epoch`).
     indirect_only: bool,
     sets: Option<Box<[PromotedStageSet]>>,
+    /// `VODKA_AB=stage_cache_off`: the flips seen when last used. An entry
+    /// from before a time off is never used after it.
+    ab_flips: u64,
 }
 
 #[derive(Clone, Default)]
@@ -1675,6 +1678,26 @@ impl PromotedStageCache {
     fn invalidate(&mut self) {
         self.epoch = PromotedStageEpoch::default();
         self.bump_generation();
+    }
+
+    /// Whether the cache may be used for this bind under
+    /// `VODKA_AB=stage_cache_off` (always, without it): not in phase B, and
+    /// back from it with every entry made before dropped.
+    #[inline]
+    fn ab_live(&mut self) -> bool {
+        use crate::abflip::{Switch, flips, names, on};
+        if !names(Switch::StageCacheOff) {
+            return true;
+        }
+        if on(Switch::StageCacheOff) {
+            return false;
+        }
+        let f = flips();
+        if self.ab_flips != f {
+            self.invalidate();
+            self.ab_flips = f;
+        }
+        true
     }
 
     #[inline]
@@ -6342,6 +6365,7 @@ impl State {
         let promoted_cache_on = promoted_stage_cache_enabled() && !crate::shows::stale_any();
         #[cfg(not(feature = "diagnostics"))]
         let promoted_cache_on = promoted_stage_cache_enabled();
+        let promoted_cache_on = promoted_cache_on && self.promoted_stage_cache.ab_live();
         let pso_raw = p.pso.as_raw() as usize;
         let mut writes_buffers = false;
         for stage in &p.stages {
@@ -9494,6 +9518,7 @@ impl State {
                     let (buf, off) = list.card_constants_at(shadow, address, u64::from(size))?;
                     let slot = self.single(heap_key, host)?;
                     host.raw_at(slot, &buf, off, u64::from(size));
+                    crate::drawstats::raw_view(list.id(), &buf, off, u64::from(size));
                     inc_promoted_table_srv(3);
                     return Some((slot, 0));
                 }
@@ -9512,6 +9537,7 @@ impl State {
                     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
                     let slot = self.single(heap_key, host)?;
                     host.raw_at(slot, &buf, off, u64::from(size));
+                    crate::drawstats::raw_view(list.id(), &buf, off, u64::from(size));
                     self.const_raw_srv.insert(key, slot);
                     if crate::perf_flags::mesh_epoch_check() {
                         self.old_epoch_now = list.old_epoch();
@@ -9550,6 +9576,7 @@ impl State {
                     hold_fed_once(&mut self.fed_held, list, copy, at, avail, Who::TableSrv);
                     let slot = self.single(heap_key, host)?;
                     host.raw_at(slot, &copy.buffer, offset - u64::from(bias), avail + u64::from(bias));
+                    crate::drawstats::raw_view(list.id(), &copy.buffer, offset - u64::from(bias), avail + u64::from(bias));
                     self.fed_table_srv_cache.insert(fed_key, (slot, bias));
                     inc_promoted_table_srv(1);
                     return Some((slot, bias));
@@ -9695,6 +9722,7 @@ impl State {
                 if offset >= u64::from(bias) && avail >= 4 {
                     let slot = self.single(heap_key, host)?;
                     host.raw_at(slot, &buf, offset - u64::from(bias), avail + u64::from(bias));
+                    crate::drawstats::raw_view(list.id(), &buf, offset - u64::from(bias), avail + u64::from(bias));
                     return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
                 }
             }
@@ -9718,6 +9746,12 @@ impl State {
                         let slot = self.single(heap_key, host)?;
                         host.raw_at(
                             slot,
+                            &shadow.buffer,
+                            offset - u64::from(bias),
+                            refresh_len + u64::from(bias),
+                        );
+                        crate::drawstats::raw_view(
+                            list.id(),
                             &shadow.buffer,
                             offset - u64::from(bias),
                             refresh_len + u64::from(bias),
@@ -10767,6 +10801,7 @@ impl State {
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
                 host.raw_at(view, buffer, 0, width);
+                crate::drawstats::raw_view(list.id(), buffer, 0, width);
                 self.list_views.insert((heap_key, chunk), view);
                 self.last_list_view = (heap_key, chunk, view);
                 Some(())
@@ -11021,6 +11056,7 @@ impl State {
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
                     host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    crate::drawstats::raw_view(list.id(), &buffer, offset, u64::from(size).next_multiple_of(256));
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)

@@ -379,6 +379,41 @@ pub(crate) mod stats {
 
     fn charge(place: Place, ns: u64) {
         PLACE_NS[place as usize].fetch_add(ns, Ordering::Relaxed);
+        FRAME_PLACE_NS[place as usize].fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// The same nanoseconds since the present before, for the hitch line
+    /// ([`frame_take`]).
+    static FRAME_PLACE_NS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+    static FRAME_PART_NS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
+
+    /// The places' and parts' nanoseconds since the last call (each
+    /// present); `None` when off.
+    pub(crate) fn frame_take() -> Option<([u64; PLACES], [u64; PARTS])> {
+        if !on() {
+            return None;
+        }
+        Some((
+            std::array::from_fn(|i| FRAME_PLACE_NS[i].swap(0, Ordering::Relaxed)),
+            std::array::from_fn(|i| FRAME_PART_NS[i].swap(0, Ordering::Relaxed)),
+        ))
+    }
+
+    /// ` | prep split ms: steps=… heap_send=…`: each place and part of at
+    /// least 0.05 ms.
+    pub(crate) fn split_text(split: &([u64; PLACES], [u64; PARTS])) -> String {
+        use std::fmt::Write;
+        let mut out = String::from(" | prep split ms:");
+        for (names, ns) in [(&PLACE_NAMES[..], &split.0[..]), (&PART_NAMES[..], &split.1[..])] {
+            for (name, &t) in names.iter().zip(ns) {
+                if t >= 50_000 {
+                    let _ = write!(out, " {name}={:.1}", t as f64 / 1e6);
+                }
+            }
+            out.push_str(" |");
+        }
+        out.pop();
+        out
     }
 
     fn ns(from: Instant, to: Instant) -> u64 {
@@ -466,8 +501,10 @@ pub(crate) mod stats {
     #[inline]
     pub(crate) fn part(part: Part, started: Option<Instant>) {
         if let Some(at) = started {
-            PART_NS[part as usize].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ns = at.elapsed().as_nanos() as u64;
+            PART_NS[part as usize].fetch_add(ns, Ordering::Relaxed);
             PART_N[part as usize].fetch_add(1, Ordering::Relaxed);
+            FRAME_PART_NS[part as usize].fetch_add(ns, Ordering::Relaxed);
         }
     }
 

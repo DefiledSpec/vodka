@@ -963,6 +963,15 @@ pub fn with_recording_priority<T>(record: impl FnOnce() -> T) -> T {
     if !recording_priority_enabled() {
         return record();
     }
+    // `VODKA_AB=no_raise`, phase B: no raise, decided once here; a phase
+    // raised before the flip restores through its own guard. A restore left
+    // pending by `restore_late` is made first.
+    if larp_gpu::abflip::on(larp_gpu::abflip::Switch::NoRaise) {
+        if larp_gpu::lateprio::installed() {
+            larp_gpu::lateprio::flush_pending();
+        }
+        return record();
+    }
     let cap = title_priority_max();
     if larp_gpu::threadprio::held(recording_target(cap)) {
         return record();

@@ -55,7 +55,12 @@ pub(crate) const EIS_SAME_ARGS: usize = 24;
 pub(crate) const BUNDLES_CACHED: usize = 25;
 pub(crate) const BUNDLES_MADE: usize = 26;
 pub(crate) const BUNDLE_VIEWS: usize = 27;
-const COUNTERS: usize = 28;
+/// `HostHeap::raw_at` views made, and of them, ones whose (buffer, offset,
+/// length) a view made earlier in the same list on this thread already had
+/// (a lower bound: a list translated across threads counts on each alone).
+const RAW_VIEWS: usize = 28;
+const RAW_REPEATS: usize = 29;
+const COUNTERS: usize = 30;
 
 static TOTAL: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 const FLUSH_EVERY: u32 = 256;
@@ -85,6 +90,38 @@ impl Drop for Local {
 
 thread_local! {
     static LOCAL: Local = const { Local { counts: [const { Cell::new(0) }; COUNTERS], events: Cell::new(0) } };
+}
+
+thread_local! {
+    /// The list (`HostList::id`, fresh at each reset) whose raw views
+    /// [`raw_view`] has seen on this thread, and those views.
+    static RAW_SEEN: std::cell::RefCell<(u64, std::collections::HashSet<(usize, u64, u64)>)> =
+        std::cell::RefCell::new((0, std::collections::HashSet::new()));
+}
+
+/// `VODKA_DRAW_STATS`: a raw buffer view of `len` bytes of `buffer` from
+/// `offset` made for list `list` (`HostList::id`).
+#[inline]
+pub(crate) fn raw_view(list: u64, buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, offset: u64, len: u64) {
+    if crate::perf_flags::draw_stats() {
+        use windows::core::Interface;
+        raw_view_seen(list, buffer.as_raw() as usize, offset, len);
+    }
+}
+
+#[cold]
+fn raw_view_seen(list: u64, buffer: usize, offset: u64, len: u64) {
+    let repeat = RAW_SEEN
+        .try_with(|seen| {
+            let mut seen = seen.borrow_mut();
+            if seen.0 != list {
+                seen.0 = list;
+                seen.1.clear();
+            }
+            !seen.1.insert((buffer, offset, len))
+        })
+        .unwrap_or(false);
+    add([(RAW_VIEWS, 1), (RAW_REPEATS, u64::from(repeat))]);
 }
 
 /// Adds each `(counter, n)`.
@@ -147,7 +184,7 @@ pub(crate) fn line(frames: f64) {
         text.push_str(&format!(
             " | tables: stand calls={:.1} stood={:.1} built={:.1} identical_to_prior={:.1} entries={:.1} carried={:.1} \
              found_anew={:.1} | binds={:.1} same_tuple={:.1} | indirect={:.1} same_args_copy={:.1} | promoted bundles \
-             cached={:.1} made={:.1} views_copied={:.1}",
+             cached={:.1} made={:.1} views_copied={:.1} | raw views made={:.1} same_in_list={:.1} ({:.0}%)",
             f(STAND_CALLS),
             f(STAND_STOOD),
             f(STAND_BUILT),
@@ -162,6 +199,9 @@ pub(crate) fn line(frames: f64) {
             f(BUNDLES_CACHED),
             f(BUNDLES_MADE),
             f(BUNDLE_VIEWS),
+            f(RAW_VIEWS),
+            f(RAW_REPEATS),
+            if c[RAW_VIEWS] > 0 { 100.0 * c[RAW_REPEATS] as f64 / c[RAW_VIEWS] as f64 } else { 0.0 },
         ));
     }
     text.push_str(crate::abflip::tag());

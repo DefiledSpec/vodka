@@ -3913,6 +3913,10 @@ fn boost_current_thread_priority() -> Option<i32> {
     #[cfg(windows)]
     {
         let target = boost_priority()?;
+        // `VODKA_AB=no_raise`, phase B: no boost, so nothing to restore.
+        if larp_gpu::abflip::on(larp_gpu::abflip::Switch::NoRaise) {
+            return None;
+        }
         if larp_gpu::threadprio::held(target) {
             return None;
         }

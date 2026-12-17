@@ -16111,6 +16111,14 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
     (0, present_flags())
 }
 
+/// The median change from one present interval to the next over the last
+/// intervals line (us), for `crate::abflip`'s window line.
+static CHANGE_MEDIAN_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn change_median_us() -> u64 {
+    CHANGE_MEDIAN_US.load(Ordering::Relaxed)
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -16123,6 +16131,9 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// `VODKA_AB=pacer` (`crate::pacer`): with the presenter, so a swap
+    /// chain made again starts it over.
+    pacer: crate::pacer::Pacer,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -16320,6 +16331,7 @@ impl Meter {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
             steps.sort_unstable();
+            CHANGE_MEDIAN_US.store(u64::from(steps[(steps.len() - 1) / 2]), Ordering::Relaxed);
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
@@ -16348,6 +16360,8 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        // `VODKA_SUBMIT_STATS`: the submission stages since the present before.
+        let prep_split = (hitch_threshold_us() != 0).then(crate::submitzones::stats::frame_take).flatten();
         #[cfg(feature = "diagnostics")]
         let fence_waits = crate::fence::waits::drain();
         let drawn_now = crate::draw::drawn();
@@ -16385,7 +16399,8 @@ impl Meter {
                     copyback_mb = format_args!("{:.2}", back[1] as f64 / 1e6),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
-                    "hitch: frame interval exceeded threshold{}",
+                    "hitch: frame interval exceeded threshold{}{}",
+                    prep_split.as_ref().map_or_else(String::new, crate::submitzones::stats::split_text),
                     crate::abflip::tag()
                 );
                 #[cfg(feature = "diagnostics")]
@@ -16903,6 +16918,7 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    p.pacer.reset();
                     let was = SWAPCHAIN_SIZE.swap(
                         (u64::from(width) << 32) | u64::from(height),
                         Ordering::AcqRel,
@@ -17101,8 +17117,11 @@ impl Host {
                     crate::xefg::before_present();
                 }
                 let (sync_interval, flags) = present_params();
+                p.pacer.before(xefg || crate::dlssfg::layer_generation_active());
                 let present_t0 = std::time::Instant::now();
-                presented(p.swap_chain.Present(sync_interval, flags));
+                let result = p.swap_chain.Present(sync_interval, flags);
+                p.pacer.after(result);
+                presented(result);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
                     crate::xefg::after_present();
@@ -17275,6 +17294,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                pacer: crate::pacer::Pacer::default(),
             })
         }
     }

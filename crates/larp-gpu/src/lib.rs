@@ -19,6 +19,7 @@ mod submitzones;
 mod submitahead;
 pub mod abflip;
 pub mod lateprio;
+mod pacer;
 pub mod threadprio;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]

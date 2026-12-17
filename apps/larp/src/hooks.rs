@@ -1650,6 +1650,12 @@ fn nested_bind(original: extern "system" fn(u64, u64) -> u64, context: u64, bloc
 
 /// Every 10 s at most: the first binds and their waits since the start.
 fn report_global_table_stats() {
+    // Under `VODKA_AB`: a line per report window instead, tagged ab=A/B.
+    if larp_gpu::abflip::active() {
+        static WINDOWED: std::sync::Once = std::sync::Once::new();
+        WINDOWED.call_once(|| larp_gpu::abflip::on_window(global_table_window_line));
+        return;
+    }
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
     let last = GLOBAL_TABLE_REPORTED.load(Ordering::Relaxed);
@@ -1667,6 +1673,27 @@ fn report_global_table_stats() {
         nested = s(STAT_NESTED),
         nested_busy = s(STAT_NESTED_BUSY),
         "global tables: binds that rewrote a block's table, and the waits"
+    );
+}
+
+/// `VODKA_AB`: the global tables' counts over one report window, per frame.
+fn global_table_window_line(frames: f64) {
+    static BEFORE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    let ids = [STAT_FIRST, STAT_WAIT_SAME, STAT_WAIT_OTHER, STAT_NESTED, STAT_NESTED_BUSY];
+    let d: [u64; 5] = std::array::from_fn(|k| {
+        let now = GLOBAL_TABLE_STATS[ids[k]].load(Ordering::Relaxed);
+        now.saturating_sub(BEFORE[k].swap(now, Ordering::Relaxed))
+    });
+    let f = |n: u64| if frames > 0.0 { n as f64 / frames } else { 0.0 };
+    tracing::info!(
+        "global tables (window): per frame: first_binds={:.1} waits_same_block={:.2} waits_other_block={:.2}          nested={:.1} nested_busy={:.2} | per_block={}{}",
+        f(d[0]),
+        f(d[1]),
+        f(d[2]),
+        f(d[3]),
+        f(d[4]),
+        per_block_locks(),
+        larp_gpu::abflip::tag(),
     );
 }
 
