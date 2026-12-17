@@ -370,6 +370,15 @@ fn inc_promoted_more(idx: usize, n: u64) {
     if crate::cardzones::draws_by_pipeline() {
         PROMOTED_MORE_STATS[idx].fetch_add(n, Ordering::Relaxed);
     }
+    if crate::perf_flags::draw_stats() {
+        let counter = match idx {
+            BUNDLE_HIT => crate::drawstats::BUNDLES_CACHED,
+            BUNDLE_MADE => crate::drawstats::BUNDLES_MADE,
+            BUNDLE_VIEWS => crate::drawstats::BUNDLE_VIEWS,
+            _ => return,
+        };
+        crate::drawstats::add([(counter, n)]);
+    }
 }
 
 /// The slots a bundle's run of consecutive dynamic slots is cut from, taken
@@ -714,6 +723,15 @@ pub(crate) struct State {
     /// length of the run of same-state executions it ended.
     indirect_last: IndirectLast,
     indirect_run: u64,
+    /// `VODKA_MESH_EPOCH_CHECK`: the list's old-rule epoch at the last bind,
+    /// and when each pad / raw-SRV cache entry was made ([`State::check_stamp`]).
+    old_epoch_now: u64,
+    check_stamps: crate::host::FastMap<(u8, u64, u64, u64), u64>,
+    /// `VODKA_DRAW_STATS`: the last bind's list, heap, live serial, refresh
+    /// key, indirect epoch and stage sequence; the last indirect
+    /// execution's argument copy.
+    last_bind_tuple: Option<(u64, usize, u64, (u64, u64), u64, u64)>,
+    last_ei_args: usize,
     /// The title's draws and dispatches recorded, and the b36 census of
     /// the indirect mesh executions: the one before on the list and this
     /// one ([`MeshLook`]), and the lengths of the runs they continue.
@@ -1414,6 +1432,8 @@ fn resolve_bundle_entries(
 #[derive(Clone, Copy)]
 struct PendingStage {
     epoch: PromotedStageEpoch,
+    /// `VODKA_MESH_EPOCH_CHECK`: the list's old-rule epoch when resolved.
+    old_epoch: u64,
     tables: [PromotedTableSnapshot; PROMOTED_STAGE_MAX_TABLES],
     table_count: u8,
     args: [PromotedStageArg; PROMOTED_STAGE_MAX_ARGS],
@@ -1430,6 +1450,7 @@ impl PendingStage {
     ) -> Self {
         Self {
             epoch,
+            old_epoch: 0,
             tables,
             table_count,
             args: [PromotedStageArg::default(); PROMOTED_STAGE_MAX_ARGS],
@@ -1495,6 +1516,8 @@ impl Default for PromotedStageArg {
 #[derive(Clone, Default)]
 struct PromotedStageEntry {
     generation: u32,
+    /// [`PendingStage::old_epoch`] of what made it.
+    old_epoch: u64,
     promoted_srv_shifts: u32,
     stage_ptr: usize,
     pso_raw: usize,
@@ -1525,6 +1548,9 @@ impl PromotedStageEntry {
 struct PromotedStageCache {
     epoch: PromotedStageEpoch,
     generation: u32,
+    /// The last change of `epoch` moved its indirect epoch only (b38
+    /// counter `misses_after_epoch`).
+    indirect_only: bool,
     sets: Option<Box<[PromotedStageSet]>>,
 }
 
@@ -1637,6 +1663,9 @@ impl PromotedStageCache {
     #[inline]
     fn sync_epoch(&mut self, epoch: PromotedStageEpoch) {
         if self.epoch != epoch || self.generation == 0 {
+            let mut was = self.epoch;
+            was.indirect_epoch = epoch.indirect_epoch;
+            self.indirect_only = self.generation != 0 && was == epoch;
             self.epoch = epoch;
             self.bump_generation();
         }
@@ -1690,6 +1719,19 @@ impl PromotedStageCache {
         None
     }
 
+    /// Whether the last epoch change, of the indirect epoch only, dropped an
+    /// entry of this stage (the generation before).
+    fn dropped_by_epoch(&self, stage_ptr: usize, pso_raw: usize, compute: bool) -> bool {
+        let before = self.generation.wrapping_sub(1);
+        self.indirect_only
+            && self.sets.as_ref().is_some_and(|sets| {
+                sets[promoted_stage_set(stage_ptr)].ways.iter().any(|e| {
+                    e.generation == before && e.generation != 0 && e.stage_ptr == stage_ptr && e.pso_raw == pso_raw
+                        && e.compute == compute
+                })
+            })
+    }
+
     #[inline]
     fn entry(&self, set_idx: usize, way_idx: usize) -> &PromotedStageEntry {
         &self.sets.as_ref().expect("lookup hit guarantees sets")[set_idx].ways[way_idx]
@@ -1735,6 +1777,7 @@ impl PromotedStageCache {
             .unwrap_or_else(|| usize::from(set.mru ^ 1));
         let dst = &mut set.ways[way_idx];
         dst.generation = generation;
+        dst.old_epoch = pending.old_epoch;
         dst.promoted_srv_shifts = promoted_srv_shifts;
         dst.stage_ptr = stage_ptr;
         dst.pso_raw = pso_raw;
@@ -4930,6 +4973,10 @@ impl State {
             last_sig,
             indirect_last,
             indirect_run,
+            old_epoch_now,
+            check_stamps,
+            last_bind_tuple,
+            last_ei_args,
             title_ops: _,
             mesh_looks,
             mesh_runs,
@@ -5009,6 +5056,10 @@ impl State {
         census.clear();
         *indirect_last = IndirectLast::default();
         *indirect_run = 0;
+        *old_epoch_now = 0;
+        check_stamps.clear();
+        *last_bind_tuple = None;
+        *last_ei_args = 0;
         mesh_looks.iter_mut().for_each(|l| l.list = 0);
         *mesh_runs = (0, 0);
         *host_pipeline = 0;
@@ -5952,6 +6003,16 @@ impl State {
     /// nothing. Drop the draw if the index buffer has no host copy or
     /// any required input's first upload was refused.
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        // (b38) No vertex or index buffer read, no vertex copy kept and the
+        // last vertex key of none: what follows would note nothing, record
+        // nothing and keep its state but the key's moment.
+        if slots == 0
+            && !indexed
+            && self.input_vertex.is_some_and(|k| k.3 == 0)
+            && self.input_copies.iter().all(|c| c.0)
+        {
+            return true;
+        }
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
@@ -6250,6 +6311,24 @@ impl State {
             if any_promoted_srvs {
                 self.prepare_srv_cache(refresh_key, indirect_epoch, stage_seq);
             }
+            if crate::perf_flags::mesh_epoch_check() {
+                self.old_epoch_now = list.old_epoch();
+            }
+            if crate::perf_flags::draw_stats() {
+                let tuple = (
+                    list.id(),
+                    list_ctx.map_or(0, |c| c.2),
+                    self.live.serial(),
+                    refresh_key,
+                    indirect_epoch,
+                    stage_seq,
+                );
+                crate::drawstats::add([
+                    (crate::drawstats::BINDS, 1),
+                    (crate::drawstats::BINDS_SAME_TUPLE, u64::from(self.last_bind_tuple == Some(tuple))),
+                ]);
+                self.last_bind_tuple = Some(tuple);
+            }
             if any_promoted_cbvs || any_promoted_srvs {
                 self.prepare_cbv_cache(refresh_key, indirect_epoch, stage_seq);
             }
@@ -6349,6 +6428,8 @@ impl State {
             let mut promoted_srv_shifts = 0u32;
             let mut cached_promoted_slot: Option<(usize, usize)> = None;
             let mut pending_cache: Option<PendingStage> = None;
+            let check_epoch = crate::perf_flags::mesh_epoch_check();
+            let mut check_cached: Option<(u32, u8, u8, [PromotedStageArg; PROMOTED_STAGE_MAX_ARGS])> = None;
             if stage_cache_eligible
                 && let Some((refresh_key, indirect_epoch, stage_seq)) = hoisted_epochs
             {
@@ -6366,8 +6447,28 @@ impl State {
                 });
                 let roots = if compute { &self.compute } else { &self.graphics };
                 let table_slots = &self.table_slots[usize::from(compute)];
-                if let Some((set_idx, way_idx)) =
-                    self.promoted_stage_cache.lookup(stage_ptr, pso_raw, compute, roots, table_slots)
+                let found = self.promoted_stage_cache.lookup(stage_ptr, pso_raw, compute, roots, table_slots);
+                // `VODKA_MESH_EPOCH_CHECK`: a hit the old rule would have
+                // missed is made anew and compared with it (below).
+                let found = match found {
+                    Some((s, w)) if check_epoch && self.promoted_stage_cache.entry(s, w).old_epoch != list.old_epoch() => {
+                        let e = self.promoted_stage_cache.entry(s, w);
+                        check_cached = Some((e.promoted_srv_shifts, e.srv_table_len, e.total_len, e.args));
+                        None
+                    }
+                    found => found,
+                };
+                crate::drawstats::add([
+                    (crate::drawstats::STAGE_LOOKUPS, 1),
+                    (if found.is_some() { crate::drawstats::STAGE_HITS } else { crate::drawstats::STAGE_MISSES }, 1),
+                ]);
+                if found.is_none()
+                    && check_cached.is_none()
+                    && self.promoted_stage_cache.dropped_by_epoch(stage_ptr, pso_raw, compute)
+                {
+                    crate::drawstats::add([(crate::drawstats::STAGE_MISS_EPOCH, 1)]);
+                }
+                if let Some((set_idx, way_idx)) = found
                 {
                     let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
                     promoted_srv_shifts = entry.promoted_srv_shifts;
@@ -6381,7 +6482,11 @@ impl State {
                 } else if let Some((tables, table_count)) =
                     collect_promoted_table_slots(stage, roots, table_slots)
                 {
-                    pending_cache = Some(PendingStage::new(epoch, tables, table_count));
+                    let mut pending = PendingStage::new(epoch, tables, table_count);
+                    if check_epoch {
+                        pending.old_epoch = list.old_epoch();
+                    }
+                    pending_cache = Some(pending);
                 }
             }
             if cached_promoted_slot.is_none() {
@@ -6716,6 +6821,35 @@ impl State {
                     }
                 }
             }
+            if let Some((shifts, srv_len, total, args)) = check_cached {
+                use crate::drawstats as d;
+                let k = match &pending_cache {
+                    Some(p) if p.all_steady => {
+                        let n = usize::from(total);
+                        if shifts == promoted_srv_shifts
+                            && srv_len == p.srv_table_len
+                            && total == p.total_len
+                            && args[..n] == p.args[..n]
+                        {
+                            d::CHECK_STAGE_SAME
+                        } else {
+                            static SAID: AtomicU64 = AtomicU64::new(0);
+                            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                                tracing::warn!(
+                                    stage = %stage.shader.hash,
+                                    cached = ?&args[..n],
+                                    fresh = ?&p.args[..usize::from(p.total_len)],
+                                    shifts = format_args!("{shifts:#x} / {promoted_srv_shifts:#x}"),
+                                    "VODKA_MESH_EPOCH_CHECK: a promoted stage made anew differs from the cached one (the first 8 are said)"
+                                );
+                            }
+                            d::CHECK_STAGE_DIFFERENT
+                        }
+                    }
+                    _ => d::CHECK_STAGE_UNCHECKED,
+                };
+                d::add([(k, 1)]);
+            }
             if let Some(pending) = &pending_cache {
                 self.promoted_stage_cache.finish(
                     pending,
@@ -6781,6 +6915,7 @@ impl State {
         // next draw. Dispatch advances its epoch when recorded.
         if writes_buffers && !compute {
             list.bump_indirect_epoch();
+            crate::drawstats::add([(crate::drawstats::EPOCH_STORE_DRAW, 1)]);
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
@@ -7384,6 +7519,7 @@ impl State {
             })
         });
         list.bump_indirect_epoch();
+        crate::drawstats::add([(crate::drawstats::EPOCH_DISPATCH, 1)]);
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -8225,6 +8361,7 @@ impl State {
             }
             list.note_gpu_work();
             list.bump_indirect_epoch();
+            crate::drawstats::add([(crate::drawstats::EPOCH_MESH, 1)]);
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
             #[cfg(feature = "diagnostics")]
@@ -8233,7 +8370,9 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            crate::barriers::totals::add([(crate::barriers::totals::DIRECT_MESH, 1)]);
+            if crate::perf_flags::indirect_census() {
+                crate::barriers::totals::add([(crate::barriers::totals::DIRECT_MESH, 1)]);
+            }
             self.title_ops += 1;
             inc_drawn();
         }
@@ -8691,7 +8830,37 @@ impl State {
     }
 
     fn cached_srv(&self, key: (u32, u32, u32)) -> Option<(u64, u32)> {
-        self.srv_gpu_cache.get(&key).or_else(|| self.srv_pad_gpu_cache.get(&key)).copied()
+        self.srv_gpu_cache.get(&key).copied().or_else(|| {
+            let hit = self.srv_pad_gpu_cache.get(&key).copied();
+            if hit.is_some() {
+                self.check_saved(0, (u64::from(key.0), u64::from(key.1), u64::from(key.2)));
+            }
+            hit
+        })
+    }
+
+    /// `VODKA_MESH_EPOCH_CHECK`: an entry of the SRV pad (0), fed pad (1) or
+    /// constant raw-SRV (2) cache was made at the list's old-rule epoch now.
+    #[inline]
+    fn check_stamp(&mut self, cache: u8, key: (u64, u64, u64)) {
+        if crate::perf_flags::mesh_epoch_check() {
+            self.check_stamps.insert((cache, key.0, key.1, key.2), self.old_epoch_now);
+        }
+    }
+
+    /// `VODKA_MESH_EPOCH_CHECK`: a hit of such an entry made before the old
+    /// rule's epoch last moved (the old rule would have missed).
+    #[inline]
+    fn check_saved(&self, cache: u8, key: (u64, u64, u64)) {
+        if crate::perf_flags::mesh_epoch_check()
+            && self.check_stamps.get(&(cache, key.0, key.1, key.2)).is_some_and(|&e| e != self.old_epoch_now)
+        {
+            crate::drawstats::add([(
+                [crate::drawstats::CHECK_PAD_SAVED, crate::drawstats::CHECK_FED_PAD_SAVED, crate::drawstats::CHECK_RAW_SAVED]
+                    [usize::from(cache)],
+                1,
+            )]);
+        }
     }
 
     /// Even a piece's system copy stops representing it after a GPU write.
@@ -8700,6 +8869,7 @@ impl State {
         let binding = (gpu, 0);
         if gpu != 0 {
             self.srv_pad_gpu_cache.insert(key, binding);
+            self.check_stamp(0, (u64::from(key.0), u64::from(key.1), u64::from(key.2)));
         }
         binding
     }
@@ -8836,6 +9006,7 @@ impl State {
                     return Ok(zeros(PromotedNull::Missed));
                 }
                 if let Some(&sg) = self.fed_pad_gpu_cache.get(&pad_key) {
+                    self.check_saved(1, (pad_key.0, u64::from(pad_key.1), u64::from(pad_key.2)));
                     inc_promoted_srv(2);
                     return Ok((sg, 0));
                 }
@@ -8846,6 +9017,7 @@ impl State {
                         return Ok(zeros(PromotedNull::Missed));
                     };
                     self.fed_pad_gpu_cache.insert(pad_key, va);
+                    self.check_stamp(1, (pad_key.0, u64::from(pad_key.1), u64::from(pad_key.2)));
                     return Ok((va, 0));
                 }
                 return Ok(zeros(PromotedNull::Missed));
@@ -9326,6 +9498,10 @@ impl State {
                 self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), stage::seq());
                 let key = (heap_key, address, size);
                 if let Some(&slot) = self.const_raw_srv.get(&key) {
+                    if crate::perf_flags::mesh_epoch_check() {
+                        self.old_epoch_now = list.old_epoch();
+                    }
+                    self.check_saved(2, (key.0 as u64, key.1, u64::from(key.2)));
                     inc_promoted_table_srv(9);
                     return Some((slot, 0));
                 }
@@ -9335,6 +9511,10 @@ impl State {
                     let slot = self.single(heap_key, host)?;
                     host.raw_at(slot, &buf, off, u64::from(size));
                     self.const_raw_srv.insert(key, slot);
+                    if crate::perf_flags::mesh_epoch_check() {
+                        self.old_epoch_now = list.old_epoch();
+                    }
+                    self.check_stamp(2, (key.0 as u64, key.1, u64::from(key.2)));
                     inc_promoted_table_srv(3);
                     return Some((slot, 0));
                 }
@@ -10072,6 +10252,9 @@ impl State {
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
+        if crate::perf_flags::draw_stats() {
+            crate::drawstats::add([(crate::drawstats::STAND_CALLS, 1), (crate::drawstats::STAND_STOOD, u64::from(stands))]);
+        }
         let prior = !stands && std::mem::take(&mut built.prior);
         let count = if stands {
             built.count
@@ -10223,6 +10406,15 @@ impl State {
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
+            if crate::perf_flags::draw_stats() {
+                let entries = built.entries.len() as u64;
+                crate::drawstats::add([
+                    (crate::drawstats::STAND_BUILT, 1),
+                    (crate::drawstats::STAND_ENTRIES, entries),
+                    (crate::drawstats::STAND_CARRIED, carried),
+                    (crate::drawstats::STAND_IDENTICAL, u64::from(from_before && carried == entries)),
+                ]);
+            }
             if !from_before {
                 return Some(());
             }
@@ -11518,6 +11710,14 @@ impl State {
             setup_failed("arguments outside title buffers");
             return false;
         };
+        if crate::perf_flags::draw_stats() {
+            let copy = std::sync::Arc::as_ptr(&args) as usize;
+            crate::drawstats::add([
+                (crate::drawstats::EIS, 1),
+                (crate::drawstats::EIS_SAME_ARGS, u64::from(copy == self.last_ei_args)),
+            ]);
+            self.last_ei_args = copy;
+        }
         let counter = match count {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
@@ -11688,9 +11888,30 @@ impl State {
             self.observe_rr_dispatch(p);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
-        if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
+        // `VODKA_MESH_EPOCH`: a mesh execution only if a stage of its
+        // pipeline can store (to buffers or images), as a draw.
+        let mesh_advances = kind == MESH
+            && (!crate::perf_flags::mesh_epoch()
+                || p.stages.iter().any(|s| {
+                    let t = s.translated();
+                    t.stores || t.stores_images
+                }));
+        if kind == DISPATCH || mesh_advances || p.stages.iter().any(|s| s.translated().stores) {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
+            crate::drawstats::add([(
+                match kind {
+                    DISPATCH => crate::drawstats::EPOCH_DISPATCH,
+                    MESH => crate::drawstats::EPOCH_MESH,
+                    _ => crate::drawstats::EPOCH_STORE_DRAW,
+                },
+                1,
+            )]);
+        } else if kind == MESH {
+            crate::drawstats::add([(crate::drawstats::EPOCH_MESH_SKIPPED, 1)]);
+            if crate::perf_flags::mesh_epoch_check() {
+                list.bump_old_epoch_only();
+            }
         }
         if crate::barriers::census::on() {
             // The records as the title gave them and as executed, and the count.
@@ -11702,26 +11923,30 @@ impl State {
             let n = if count.is_some() { 3 } else { 2 };
             self.census_work(list, kind == DISPATCH, &extra[..n]);
         }
-        let seq_before = quiet_seq(list);
-        let seqs_before = (
-            list.work_seq.load(Ordering::Relaxed),
-            list.barrier_seq.load(Ordering::Relaxed),
-            self.title_ops,
-        );
+        // `VODKA_INDIRECT_CENSUS=1` (b35/b36 census, off by default).
+        let census = crate::perf_flags::indirect_census();
+        let seq_before = if census { quiet_seq(list) } else { 0 };
+        let seqs_before = if census {
+            (list.work_seq.load(Ordering::Relaxed), list.barrier_seq.load(Ordering::Relaxed), self.title_ops)
+        } else {
+            (0, 0, 0)
+        };
         list.note_gpu_work();
         if kind == DISPATCH {
             crate::gpurank::indirect_dispatch(list);
         }
-        if kind == MESH {
-            self.mesh_census(list, seqs_before, (bounded.as_raw() as usize, at, u64::from(max) * u64::from(exec_stride)));
+        if census {
+            if kind == MESH {
+                self.mesh_census(list, seqs_before, (bounded.as_raw() as usize, at, u64::from(max) * u64::from(exec_stride)));
+            }
+            self.indirect_census(
+                list,
+                seq_before,
+                (kind, sig_kind, sig_stride),
+                (bounded.as_raw() as usize, at, u64::from(max) * u64::from(exec_stride)),
+                (counter.is_some(), if parts.is_some() { u64::from(crate::indirect::SPLIT) } else { 1 }),
+            );
         }
-        self.indirect_census(
-            list,
-            seq_before,
-            (kind, sig_kind, sig_stride),
-            (bounded.as_raw() as usize, at, u64::from(max) * u64::from(exec_stride)),
-            (counter.is_some(), if parts.is_some() { u64::from(crate::indirect::SPLIT) } else { 1 }),
-        );
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)

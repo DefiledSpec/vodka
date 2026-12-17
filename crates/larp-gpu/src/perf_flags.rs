@@ -103,6 +103,10 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     BARRIER_JOIN,
     GPU_RANK,
     KNOCK,
+    INDIRECT_CENSUS,
+    MESH_EPOCH,
+    MESH_EPOCH_CHECK,
+    DRAW_STATS,
     HEAP_PREPASS,
     SUBMIT_STATS,
     HEAP_PASS_LEAN,
@@ -607,6 +611,69 @@ fn gpu_rank_of(value: Option<&str>) -> u32 {
         Some("all" | "every") => 1,
         Some(n) => n.parse::<u32>().map_or(16, |n| n.max(1)),
     }
+}
+
+const INDIRECT_CENSUS: &str = "VODKA_INDIRECT_CENSUS";
+
+/// `VODKA_INDIRECT_CENSUS=1` (default off): the b35/b36 census of the
+/// title's indirect executions (`crate::draw` `indirect_census`,
+/// `mesh_census`) and its `indirect:` / `indirect mesh:` lines. Off, the
+/// draw path does none of its work. Read once.
+#[inline]
+pub(crate) fn indirect_census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(INDIRECT_CENSUS).ok().as_deref());
+        tracing::info!(on, "perf: census of the title's indirect executions ({INDIRECT_CENSUS})");
+        on
+    })
+}
+
+const MESH_EPOCH: &str = "VODKA_MESH_EPOCH";
+const MESH_EPOCH_CHECK: &str = "VODKA_MESH_EPOCH_CHECK";
+
+/// `VODKA_MESH_EPOCH=1` (default off): an indirect mesh execution advances
+/// its list's indirect epoch only if a stage of its pipeline can store to
+/// memory (`crate::draw`), as draws do; the caches the epoch scopes (the
+/// promoted-stage cache, the SRV pad caches, the constant raw-SRV cache)
+/// last across non-storing mesh draws. `VODKA_MESH_EPOCH_CHECK=1`
+/// (diagnostic) implies it and checks it ([`mesh_epoch_check`]). Read once.
+#[inline]
+pub(crate) fn mesh_epoch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(MESH_EPOCH).ok().as_deref()) || mesh_epoch_check();
+        tracing::info!(on, "perf: mesh draws advance the indirect epoch only when they store ({MESH_EPOCH})");
+        on
+    })
+}
+
+/// `VODKA_MESH_EPOCH_CHECK=1` (diagnostic): the caches keep the old rule's
+/// lifetime (every mesh execution ends it), and each result made anew
+/// where the new rule would have reused one is compared with it
+/// (`crate::draw`, the `mesh epoch:` line). Read once.
+#[inline]
+pub(crate) fn mesh_epoch_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(MESH_EPOCH_CHECK).ok().as_deref());
+        tracing::info!(on, "perf: DIAGNOSTIC check of the mesh epoch rule ({MESH_EPOCH_CHECK})");
+        on
+    })
+}
+
+const DRAW_STATS: &str = "VODKA_DRAW_STATS";
+
+/// `VODKA_DRAW_STATS=1` (default off): the costlier counters of the
+/// `per-draw:` line (`crate::drawstats`). Read once.
+#[inline]
+pub(crate) fn draw_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(DRAW_STATS).ok().as_deref());
+        tracing::info!(on, "perf: per-draw bookkeeping counters ({DRAW_STATS})");
+        on
+    })
 }
 
 const KNOCK: &str = "VODKA_KNOCK";

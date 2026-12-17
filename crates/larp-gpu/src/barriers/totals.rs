@@ -403,6 +403,8 @@ pub(crate) fn line(frames: f64) {
         f(JOIN_CHECKED),
         counts[JOIN_CHECK_FAILED],
     );
+    let census = crate::perf_flags::indirect_census();
+    if census || crate::perf_flags::knock() != 0 {
     tracing::info!(
         "indirect: per frame: executions={:.1} ExecuteIndirect calls={:.1} with_count={:.1} mesh={:.1} same_state={:.1} adjacent={:.1} runs>=2={:.1} runs>=5={:.1} runs>=17={:.1} longest_run={} | knock={} knocked={:.1} not_knocked={:.1}",
         f(IND_EXECS),
@@ -419,6 +421,8 @@ pub(crate) fn line(frames: f64) {
         f(KNOCKED),
         f(KNOCK_NOT_APPLIED),
     );
+    }
+    if census {
     tracing::info!(
         "indirect mesh: per frame: first_on_list={:.1} pairs={:.1} | between: any={:.1} title_barriers={:.1} title_ops={:.1} own={:.1} own_cmds={:.1} | nothing_between={:.1} differ: pipeline={:.1} root_sig={:.1} heaps={:.1} fixed={:.1} tables={:.1} | same_but_root={:.1} identical={:.1} pipeline_only={:.1} const_pairs={:.1} const_dwords={:.1} rootview_pairs={:.1} rootviews={:.1} | records: same_buffer={:.1} contiguous={:.1} monotonic={:.1} fixed_stride={:.1} | runs>=2={:.1} >=5={:.1} >=17={:.1} longest={} | with_pipeline_change runs>=2={:.1} >=5={:.1} >=17={:.1} longest={} | direct_mesh={:.1}",
         f(M_FIRST),
@@ -455,6 +459,7 @@ pub(crate) fn line(frames: f64) {
         M_PLONGEST.swap(0, Relaxed),
         f(DIRECT_MESH),
     );
+    }
     super::gputime::line(secs, counted);
     super::census::line(secs, counted, if counted > 0.0 { counts[CALLS] as f64 / counted } else { 0.0 });
 }

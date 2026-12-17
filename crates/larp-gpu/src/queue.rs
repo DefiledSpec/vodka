@@ -1419,6 +1419,7 @@ fn present_ahead_now() -> bool {
         && !*FRAMES_LISTED.get_or_init(|| std::env::var_os("LARP_CAPTURE_FRAMES").is_some_and(|v| !v.is_empty()))
         && !crate::xefg::on()
         && !crate::dlssfg::dlss_wanted()
+        && !crate::dlssfg::layer_generation_active()
         && !crate::framewarp::active()
 }
 

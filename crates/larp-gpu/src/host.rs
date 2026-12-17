@@ -2878,6 +2878,9 @@ pub(crate) struct HostList {
     /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
     /// `draw::State`'s cached zero-GS indirect argument expansion.
     indirect_epoch: std::sync::atomic::AtomicU64,
+    /// `VODKA_MESH_EPOCH_CHECK`: the indirect epoch as the old rule moves it
+    /// (every indirect mesh execution too).
+    old_epoch: std::sync::atomic::AtomicU64,
     /// Whether at least one GPU-observable command (draw, dispatch, indirect,
     /// barrier, copy, clear, resolve, occlusion query, or foreign pass) was
     /// recorded since the list opened. Empty / state-only lists are skipped
@@ -8406,6 +8409,7 @@ impl Host {
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+                old_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(TwinSyncTracker::default()),
                 barrier_batches: Mutex::default(),
@@ -13157,6 +13161,7 @@ impl HostList {
         self.prof.reset();
         self.rank.reset();
         self.indirect_epoch.store(0, Ordering::Relaxed);
+        self.old_epoch.store(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
             let had_held = !deferred.copies_held.is_empty();
@@ -13246,7 +13251,9 @@ impl HostList {
     ) {
         // A run of copies on the card ends ahead of the title's barriers.
         self.end_copy_run();
-        self.barrier_seq.fetch_add(1, Ordering::Relaxed);
+        if crate::perf_flags::indirect_census() {
+            self.barrier_seq.fetch_add(1, Ordering::Relaxed);
+        }
         let wait_last = self.wait_last.swap(false, Ordering::Relaxed);
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
         if wait_last && pending.is_empty() {
@@ -13380,7 +13387,9 @@ impl HostList {
     /// Commands that cannot modify either twin can retain a synchronized depth region.
     #[inline(always)]
     pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
-        self.work_seq.fetch_add(1, Ordering::Relaxed);
+        if crate::perf_flags::indirect_census() {
+            self.work_seq.fetch_add(1, Ordering::Relaxed);
+        }
         self.flush_pending_barriers();
         self.note_work(preserves_twin);
     }
@@ -13467,6 +13476,22 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn bump_indirect_epoch(&self) {
         self.indirect_epoch.fetch_add(1, Ordering::Relaxed);
+        crate::drawstats::add([(crate::drawstats::EPOCH_ALL, 1)]);
+        if crate::perf_flags::mesh_epoch_check() {
+            self.old_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `VODKA_MESH_EPOCH_CHECK`: an indirect mesh execution the new rule
+    /// does not advance the epoch for; the old rule's epoch moves.
+    pub(crate) fn bump_old_epoch_only(&self) {
+        self.old_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `VODKA_MESH_EPOCH_CHECK`: the old rule's epoch.
+    #[inline(always)]
+    pub(crate) fn old_epoch(&self) -> u64 {
+        self.old_epoch.load(Ordering::Relaxed)
     }
 
     /// Current indirect-argument invalidation epoch for this recording.
@@ -16526,6 +16551,7 @@ impl Meter {
         // Each second's frames; the `barriers:` line every ten seconds or so,
         // as the `heap pass:` line below.
         crate::barriers::totals::line(frames);
+        crate::drawstats::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
         presents_ahead_line();

@@ -375,6 +375,13 @@ pub(crate) fn dlss_wanted() -> bool {
     }
 }
 
+/// Whether the layer's frame generation (DLSS or FSR) is requested now, or
+/// still generated at the last present (the present where it switches
+/// off): presents then go through the generator's path, not ahead.
+pub(crate) fn layer_generation_active() -> bool {
+    wanted().1 != 0 || generated_each() != 0
+}
+
 /// The frames generated to each of the title's as of its last present (0:
 /// off), and the generator (its index and one; 0: off); changed only by
 /// [`switch`], under the lock of [`PRESENTING`], which holds a presenting

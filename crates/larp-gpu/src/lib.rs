@@ -91,6 +91,7 @@ pub mod cardzones;
 mod gpuprofile;
 mod gpurank;
 mod knock;
+mod drawstats;
 mod fillclose;
 mod formatviews;
 mod hairtables;
