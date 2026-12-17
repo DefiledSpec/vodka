@@ -1758,6 +1758,19 @@ impl HostPipeline {
                 Err(e) => return rejected("mesh", e),
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
+            if crate::perf_flags::knock() == crate::perf_flags::KNOCK_MESH_NULL {
+                let null_name = super::blobs::name(
+                    "mesh triangles knock-null",
+                    &root_blob,
+                    &[code_bytes(&code(0)), code_bytes(&code(1))],
+                    &state,
+                );
+                let null_ps = D3D12_SHADER_BYTECODE::default();
+                match mesh_pipeline(&host.device, &root, crate::knock::null_ms(), null_ps, g, sample_mask, depth_bounds, &null_name) {
+                    Ok(twin) => crate::knock::keep(&pso, twin),
+                    Err(e) => tracing::warn!(?shaders, %e, "VODKA_KNOCK=mesh_null: no twin pipeline"),
+                }
+            }
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();

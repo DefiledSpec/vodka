@@ -90,6 +90,7 @@ mod finals;
 pub mod cardzones;
 mod gpuprofile;
 mod gpurank;
+mod knock;
 mod fillclose;
 mod formatviews;
 mod hairtables;

@@ -615,13 +615,16 @@ const KNOCK: &str = "VODKA_KNOCK";
 pub(crate) const KNOCK_INDIRECT_MESH: u8 = 1;
 pub(crate) const KNOCK_MESH_PS: u8 = 2;
 pub(crate) const KNOCK_MESH_CULL: u8 = 3;
+pub(crate) const KNOCK_MESH_NULL: u8 = 4;
 
 /// `VODKA_KNOCK` (default off), a DIAGNOSTIC: the picture is wrong on
 /// purpose. `indirect_mesh`: the title's indirect mesh dispatches are not
 /// recorded (what they cost in all). `mesh_ps`: mesh pipelines are made
 /// without their pixel shader (what shading costs). `mesh_cull`: indirect
 /// mesh dispatches run with empty scissor rectangles (mesh shaders run,
-/// nothing is rasterized or shaded). Nothing else changes: no fence, count
+/// nothing is rasterized or shaded). `mesh_null`: indirect mesh
+/// dispatches run with the title's arguments on a twin pipeline whose mesh
+/// shader emits nothing (`crate::knock`). Nothing else changes: no fence, count
 /// buffer or barrier is skipped. Read once.
 #[inline]
 pub(crate) fn knock() -> u8 {
@@ -641,6 +644,7 @@ fn knock_of(value: Option<&str>) -> u8 {
         Some("indirect_mesh" | "indirect-mesh") => KNOCK_INDIRECT_MESH,
         Some("mesh_ps" | "mesh-ps") => KNOCK_MESH_PS,
         Some("mesh_cull" | "mesh-cull" | "mesh_scissor") => KNOCK_MESH_CULL,
+        Some("mesh_null" | "mesh-null") => KNOCK_MESH_NULL,
         _ => 0,
     }
 }

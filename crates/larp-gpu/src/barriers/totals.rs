@@ -142,7 +142,45 @@ pub(crate) const IND_RUNS5: usize = 63;
 pub(crate) const IND_RUNS17: usize = 64;
 pub(crate) const KNOCKED: usize = 65;
 pub(crate) const KNOCK_NOT_APPLIED: usize = 66;
-pub(crate) const COUNTERS: usize = 67;
+/// b36, always counted: indirect mesh executions against the one before on
+/// the same list (`crate::draw` `mesh_census`), and direct mesh dispatches.
+pub(crate) const M_FIRST: usize = 67;
+pub(crate) const M_PAIRS: usize = 68;
+pub(crate) const M_BETWEEN: usize = 69;
+pub(crate) const M_BETWEEN_BARRIERS: usize = 70;
+pub(crate) const M_BETWEEN_TITLE: usize = 71;
+pub(crate) const M_BETWEEN_OWN: usize = 72;
+pub(crate) const M_OWN_CMDS: usize = 73;
+pub(crate) const M_QUIET: usize = 74;
+pub(crate) const M_DIFF_PIPE: usize = 75;
+pub(crate) const M_DIFF_ROOTSIG: usize = 76;
+pub(crate) const M_DIFF_HEAPS: usize = 77;
+pub(crate) const M_DIFF_FIXED: usize = 78;
+pub(crate) const M_DIFF_TABLES: usize = 79;
+pub(crate) const M_SBR: usize = 80;
+pub(crate) const M_IDENTICAL: usize = 81;
+pub(crate) const M_PIPE_ONLY: usize = 82;
+pub(crate) const M_CONST_PAIRS: usize = 83;
+pub(crate) const M_CONST_DWORDS: usize = 84;
+pub(crate) const M_DESC_PAIRS: usize = 85;
+pub(crate) const M_DESC_COUNT: usize = 86;
+pub(crate) const M_SAME_BUFFER: usize = 87;
+pub(crate) const M_CONTIGUOUS: usize = 88;
+pub(crate) const M_MONOTONIC: usize = 89;
+pub(crate) const M_FIXED_STRIDE: usize = 90;
+pub(crate) const M_RUNS2: usize = 91;
+pub(crate) const M_RUNS5: usize = 92;
+pub(crate) const M_RUNS17: usize = 93;
+pub(crate) const M_PRUNS2: usize = 94;
+pub(crate) const M_PRUNS5: usize = 95;
+pub(crate) const M_PRUNS17: usize = 96;
+pub(crate) const DIRECT_MESH: usize = 97;
+pub(crate) const COUNTERS: usize = 98;
+
+/// The longest `same_but_root` run, and the longest run also letting the
+/// pipeline change, since the line before.
+pub(crate) static M_LONGEST: AtomicU64 = AtomicU64::new(0);
+pub(crate) static M_PLONGEST: AtomicU64 = AtomicU64::new(0);
 
 /// The longest run of same-state indirect executions since the line before.
 pub(crate) static IND_LONGEST: AtomicU64 = AtomicU64::new(0);
@@ -380,6 +418,42 @@ pub(crate) fn line(frames: f64) {
         crate::perf_flags::knock(),
         f(KNOCKED),
         f(KNOCK_NOT_APPLIED),
+    );
+    tracing::info!(
+        "indirect mesh: per frame: first_on_list={:.1} pairs={:.1} | between: any={:.1} title_barriers={:.1} title_ops={:.1} own={:.1} own_cmds={:.1} | nothing_between={:.1} differ: pipeline={:.1} root_sig={:.1} heaps={:.1} fixed={:.1} tables={:.1} | same_but_root={:.1} identical={:.1} pipeline_only={:.1} const_pairs={:.1} const_dwords={:.1} rootview_pairs={:.1} rootviews={:.1} | records: same_buffer={:.1} contiguous={:.1} monotonic={:.1} fixed_stride={:.1} | runs>=2={:.1} >=5={:.1} >=17={:.1} longest={} | with_pipeline_change runs>=2={:.1} >=5={:.1} >=17={:.1} longest={} | direct_mesh={:.1}",
+        f(M_FIRST),
+        f(M_PAIRS),
+        f(M_BETWEEN),
+        f(M_BETWEEN_BARRIERS),
+        f(M_BETWEEN_TITLE),
+        f(M_BETWEEN_OWN),
+        f(M_OWN_CMDS),
+        f(M_QUIET),
+        f(M_DIFF_PIPE),
+        f(M_DIFF_ROOTSIG),
+        f(M_DIFF_HEAPS),
+        f(M_DIFF_FIXED),
+        f(M_DIFF_TABLES),
+        f(M_SBR),
+        f(M_IDENTICAL),
+        f(M_PIPE_ONLY),
+        f(M_CONST_PAIRS),
+        f(M_CONST_DWORDS),
+        f(M_DESC_PAIRS),
+        f(M_DESC_COUNT),
+        f(M_SAME_BUFFER),
+        f(M_CONTIGUOUS),
+        f(M_MONOTONIC),
+        f(M_FIXED_STRIDE),
+        f(M_RUNS2),
+        f(M_RUNS5),
+        f(M_RUNS17),
+        M_LONGEST.swap(0, Relaxed),
+        f(M_PRUNS2),
+        f(M_PRUNS5),
+        f(M_PRUNS17),
+        M_PLONGEST.swap(0, Relaxed),
+        f(DIRECT_MESH),
     );
     super::gputime::line(secs, counted);
     super::census::line(secs, counted, if counted > 0.0 { counts[CALLS] as f64 / counted } else { 0.0 });

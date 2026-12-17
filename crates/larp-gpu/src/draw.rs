@@ -714,6 +714,12 @@ pub(crate) struct State {
     /// length of the run of same-state executions it ended.
     indirect_last: IndirectLast,
     indirect_run: u64,
+    /// The title's draws and dispatches recorded, and the b36 census of
+    /// the indirect mesh executions: the one before on the list and this
+    /// one ([`MeshLook`]), and the lengths of the runs they continue.
+    title_ops: u64,
+    mesh_looks: Box<[MeshLook; 2]>,
+    mesh_runs: (u64, u64),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -4924,6 +4930,9 @@ impl State {
             last_sig,
             indirect_last,
             indirect_run,
+            title_ops: _,
+            mesh_looks,
+            mesh_runs,
             tables_gone,
             upload_blocks,
             part,
@@ -5000,6 +5009,8 @@ impl State {
         census.clear();
         *indirect_last = IndirectLast::default();
         *indirect_run = 0;
+        mesh_looks.iter_mut().for_each(|l| l.list = 0);
+        *mesh_runs = (0, 0);
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
@@ -7396,6 +7407,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
+        self.title_ops += 1;
         inc_dispatched();
     }
 
@@ -8221,6 +8233,8 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
+            crate::barriers::totals::add([(crate::barriers::totals::DIRECT_MESH, 1)]);
+            self.title_ops += 1;
             inc_drawn();
         }
         self.queried(list, ran);
@@ -11193,6 +11207,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
+            self.title_ops += 1;
             inc_drawn();
         }
         self.queried(list, ran);
@@ -11388,6 +11403,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
+            self.title_ops += 1;
             inc_drawn();
         }
         let ran = prepared.is_some();
@@ -11686,8 +11702,16 @@ impl State {
             let n = if count.is_some() { 3 } else { 2 };
             self.census_work(list, kind == DISPATCH, &extra[..n]);
         }
-        let seq_before = list.work_seq.load(Ordering::Relaxed);
+        let seq_before = quiet_seq(list);
+        let seqs_before = (
+            list.work_seq.load(Ordering::Relaxed),
+            list.barrier_seq.load(Ordering::Relaxed),
+            self.title_ops,
+        );
         list.note_gpu_work();
+        if kind == MESH {
+            self.mesh_census(list, seqs_before, (bounded.as_raw() as usize, at, u64::from(max) * u64::from(exec_stride)));
+        }
         self.indirect_census(
             list,
             seq_before,
@@ -11741,6 +11765,21 @@ impl State {
             let cull = kind == MESH
                 && crate::perf_flags::knock() == crate::perf_flags::KNOCK_MESH_CULL
                 && knock_scissors(list, &self.scissors);
+            // `VODKA_KNOCK=mesh_null` (diagnostic): on the bound pipeline's
+            // twin, the bound pipeline put back right after.
+            let twin = if kind == MESH && crate::perf_flags::knock() == crate::perf_flags::KNOCK_MESH_NULL {
+                let twin = crate::knock::twin(self.host_pipeline);
+                crate::barriers::totals::add([(
+                    if twin.is_some() { crate::barriers::totals::KNOCKED } else { crate::barriers::totals::KNOCK_NOT_APPLIED },
+                    1,
+                )]);
+                if let Some((_, null)) = &twin {
+                    unsafe { list.list.SetPipelineState(null) };
+                }
+                twin
+            } else {
+                None
+            };
             unsafe {
                 list.list.ExecuteIndirect(
                     signature,
@@ -11754,6 +11793,9 @@ impl State {
             if cull {
                 crate::draw::scissors(list, &self.scissors);
             }
+            if let Some((pso, _)) = &twin {
+                unsafe { list.list.SetPipelineState(pso) };
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -11762,8 +11804,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
+            self.title_ops += 1;
             inc_dispatched();
         } else {
+            self.title_ops += 1;
             inc_drawn();
         }
         true
@@ -11784,6 +11828,37 @@ fn knock_scissors(list: &HostList, title: &[RECT]) -> bool {
     scissors(list, &empty[..title.len()]);
     totals::add([(totals::KNOCKED, 1)]);
     true
+}
+
+/// What the list recorded, title barriers included: unchanged between two
+/// commands, nothing was recorded between them.
+fn quiet_seq(list: &HostList) -> u64 {
+    list.work_seq.load(Ordering::Relaxed).wrapping_add(list.barrier_seq.load(Ordering::Relaxed))
+}
+
+/// The b36 census: an indirect mesh execution as the host list had it.
+#[derive(Default)]
+struct MeshLook {
+    /// The list's id, 0: none.
+    list: u64,
+    /// After it: the list's `work_seq`, `barrier_seq` and the title's
+    /// draws and dispatches.
+    seqs: (u64, u64, u64),
+    pipeline: usize,
+    root: usize,
+    heaps: [usize; 2],
+    /// Targets and fixed-function state, hashed.
+    fixed: u64,
+    /// The graphics root arguments: kind, value, and their constants in
+    /// `words` (start, length).
+    params: Vec<(u8, u64, u32, u32)>,
+    words: Vec<u32>,
+    /// The records' host buffer, where they start and end, and the step
+    /// from the one before's start.
+    buffer: usize,
+    at: u64,
+    end: u64,
+    step: u64,
 }
 
 /// The b35 census: an indirect execution, for the next on the list.
@@ -11854,6 +11929,163 @@ impl State {
         h
     }
 
+    /// Targets and fixed-function state, hashed.
+    fn fixed_print(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        mix(self.targets_key);
+        mix(u64::from(self.topology));
+        for v in &self.viewports {
+            mix(u64::from(v.TopLeftX.to_bits()) << 32 | u64::from(v.TopLeftY.to_bits()));
+            mix(u64::from(v.Width.to_bits()) << 32 | u64::from(v.Height.to_bits()));
+            mix(u64::from(v.MinDepth.to_bits()) << 32 | u64::from(v.MaxDepth.to_bits()));
+        }
+        for r in &self.scissors {
+            mix((r.left as u32 as u64) << 32 | r.top as u32 as u64);
+            mix((r.right as u32 as u64) << 32 | r.bottom as u32 as u64);
+        }
+        if let Some(b) = self.blend {
+            b.iter().for_each(|x| mix(u64::from(x.to_bits())));
+        }
+        mix(self.stencil.map_or(u64::MAX, u64::from));
+        if let Some(d) = self.depth_bounds {
+            mix(u64::from(d[0].to_bits()) << 32 | u64::from(d[1].to_bits()));
+        }
+        h
+    }
+
+    /// Always on (b36): an indirect mesh execution against the one before
+    /// on the list. Between them: title barriers, title draws or
+    /// dispatches, other commands (the layer's own, roughly: commands noted
+    /// less the title's). With nothing between: what differs (pipeline,
+    /// root signature, heaps, targets and fixed-function state, root
+    /// tables, root constants and root views), the records' placement, and
+    /// runs of executions that differ in root constants and views only
+    /// (`same_but_root`) or in those and the pipeline.
+    fn mesh_census(&mut self, list: &HostList, (seq, bseq, ops): (u64, u64, u64), (buffer, at, bytes): (usize, u64, u64)) {
+        use crate::barriers::totals::{self as t, add};
+        let fixed = self.fixed_print();
+        let [last, now] = &mut *self.mesh_looks;
+        now.list = list.id();
+        // (`self.title_ops + 1`: the execution counts itself when recorded.)
+        now.seqs = (list.work_seq.load(Ordering::Relaxed), list.barrier_seq.load(Ordering::Relaxed), self.title_ops + 1);
+        now.pipeline = self.host_pipeline;
+        now.root = self.host_roots[0];
+        now.heaps = self.host_heaps;
+        now.fixed = fixed;
+        now.params.clear();
+        now.words.clear();
+        for had in &self.sent.had[0] {
+            let words = had.words();
+            let start = now.words.len() as u32;
+            if had.kind == Arg::Constants as u8 {
+                now.words.extend_from_slice(words);
+            }
+            now.params.push((had.kind, had.value, start, now.words.len() as u32 - start));
+        }
+        now.buffer = buffer;
+        now.at = at;
+        now.end = at.saturating_add(bytes);
+        now.step = 0;
+        let (run, prun) = &mut self.mesh_runs;
+        if last.list != now.list || last.list == 0 {
+            add([(t::M_FIRST, 1)]);
+            (*run, *prun) = (1, 1);
+            std::mem::swap(last, now);
+            return;
+        }
+        let between = (seq.wrapping_sub(last.seqs.0), bseq.wrapping_sub(last.seqs.1), ops.wrapping_sub(last.seqs.2));
+        if between != (0, 0, 0) {
+            let own = between.0.saturating_sub(between.2);
+            add([
+                (t::M_PAIRS, 1),
+                (t::M_BETWEEN, 1),
+                (t::M_BETWEEN_BARRIERS, u64::from(between.1 > 0)),
+                (t::M_BETWEEN_TITLE, u64::from(between.2 > 0)),
+                (t::M_BETWEEN_OWN, u64::from(own > 0)),
+                (t::M_OWN_CMDS, own),
+            ]);
+            (*run, *prun) = (1, 1);
+            std::mem::swap(last, now);
+            return;
+        }
+        let same_pipe = last.pipeline == now.pipeline;
+        let same_root = last.root == now.root;
+        let same_heaps = last.heaps == now.heaps;
+        let same_fixed = last.fixed == now.fixed;
+        let shaped = last.params.len() == now.params.len()
+            && last.params.iter().zip(&now.params).all(|(a, b)| a.0 == b.0 && a.3 == b.3);
+        let (mut tables, mut views, mut dwords, mut blocks) = (0u64, 0u64, 0u64, 0u64);
+        if shaped {
+            for (a, b) in last.params.iter().zip(&now.params) {
+                match a.0 {
+                    k if k == Arg::Table as u8 => tables += u64::from(a.1 != b.1),
+                    k if k == Arg::Constants as u8 => {
+                        let x = &last.words[a.2 as usize..(a.2 + a.3) as usize];
+                        let y = &now.words[b.2 as usize..(b.2 + b.3) as usize];
+                        let d = x.iter().zip(y).filter(|(p, q)| p != q).count() as u64;
+                        dwords += d;
+                        blocks += u64::from(d > 0);
+                    }
+                    0 => {}
+                    _ => views += u64::from(a.1 != b.1),
+                }
+            }
+        }
+        let keeps = same_root && same_heaps && same_fixed && shaped && tables == 0;
+        let same_but_root = keeps && same_pipe;
+        let pipe_only = keeps && !same_pipe;
+        if same_but_root {
+            *run += 1;
+        } else {
+            *run = 1;
+        }
+        if keeps {
+            *prun += 1;
+        } else {
+            *prun = 1;
+        }
+        let reach = |n: u64| (u64::from(n == 2), u64::from(n == 5), u64::from(n == 17));
+        let (r2, r5, r17) = if same_but_root { reach(*run) } else { (0, 0, 0) };
+        let (p2, p5, p17) = if keeps { reach(*prun) } else { (0, 0, 0) };
+        if same_but_root && *run > t::M_LONGEST.load(Ordering::Relaxed) {
+            t::M_LONGEST.fetch_max(*run, Ordering::Relaxed);
+        }
+        if keeps && *prun > t::M_PLONGEST.load(Ordering::Relaxed) {
+            t::M_PLONGEST.fetch_max(*prun, Ordering::Relaxed);
+        }
+        let same_buffer = same_but_root && last.buffer == now.buffer;
+        now.step = now.at.wrapping_sub(last.at);
+        let placed = |c: bool| u64::from(same_buffer && c);
+        add([
+            (t::M_PAIRS, 1),
+            (t::M_QUIET, 1),
+            (t::M_DIFF_PIPE, u64::from(!same_pipe)),
+            (t::M_DIFF_ROOTSIG, u64::from(!same_root)),
+            (t::M_DIFF_HEAPS, u64::from(!same_heaps)),
+            (t::M_DIFF_FIXED, u64::from(!same_fixed)),
+            (t::M_DIFF_TABLES, u64::from(!shaped || tables > 0)),
+            (t::M_SBR, u64::from(same_but_root)),
+            (t::M_IDENTICAL, u64::from(same_but_root && dwords == 0 && views == 0)),
+            (t::M_PIPE_ONLY, u64::from(pipe_only)),
+            (t::M_CONST_PAIRS, u64::from(same_but_root && blocks > 0)),
+            (t::M_CONST_DWORDS, if same_but_root { dwords } else { 0 }),
+            (t::M_DESC_PAIRS, u64::from(same_but_root && views > 0)),
+            (t::M_DESC_COUNT, if same_but_root { views } else { 0 }),
+            (t::M_SAME_BUFFER, u64::from(same_buffer)),
+            (t::M_CONTIGUOUS, placed(now.at == last.end)),
+            (t::M_MONOTONIC, placed(now.at > last.at)),
+            (t::M_FIXED_STRIDE, placed(last.step != 0 && now.step == last.step)),
+            (t::M_RUNS2, r2),
+            (t::M_RUNS5, r5),
+            (t::M_RUNS17, r17),
+            (t::M_PRUNS2, p2),
+            (t::M_PRUNS5, p5),
+            (t::M_PRUNS17, p17),
+        ]);
+        std::mem::swap(last, now);
+    }
+
     /// Always on (b35): counts an indirect execution of the title's `kind`
     /// run as `sig` (kind, stride) reading `bytes` of records at `at` in
     /// `buffer`, whether with a count, in `calls` host calls; and whether
@@ -11893,7 +12125,7 @@ impl State {
         }
         self.indirect_last = IndirectLast {
             list: id,
-            seq: list.work_seq.load(Ordering::Relaxed),
+            seq: quiet_seq(list),
             print,
             buffer,
             end: at.saturating_add(bytes),

@@ -2919,6 +2919,8 @@ pub(crate) struct HostList {
     /// queued: unchanged between two indirect executions, nothing was
     /// recorded between them (the b35 census, `crate::draw`).
     pub(crate) work_seq: AtomicU64,
+    /// Bumped by every title barrier call queued (the b36 census).
+    pub(crate) barrier_seq: AtomicU64,
     /// A logically closed title recording whose worker left the native list
     /// open. Only the submitter can append commands after that handoff.
     pending_close: std::sync::atomic::AtomicBool,
@@ -8418,6 +8420,7 @@ impl Host {
                 prof: crate::gpuprofile::OnList::default(),
                 rank: crate::gpurank::OnList::default(),
                 work_seq: AtomicU64::new(0),
+                barrier_seq: AtomicU64::new(0),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicU16::new(0),
                 _alive: Counted::new(),
@@ -13243,7 +13246,7 @@ impl HostList {
     ) {
         // A run of copies on the card ends ahead of the title's barriers.
         self.end_copy_run();
-        self.work_seq.fetch_add(1, Ordering::Relaxed);
+        self.barrier_seq.fetch_add(1, Ordering::Relaxed);
         let wait_last = self.wait_last.swap(false, Ordering::Relaxed);
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
         if wait_last && pending.is_empty() {
