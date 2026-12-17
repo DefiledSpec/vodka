@@ -92,6 +92,12 @@ use windows::core::Interface;
 use crate::host::HostList;
 
 pub(crate) mod census;
+mod join;
+
+/// A title call queued right behind a wait of the layer's own (`join`).
+pub(crate) fn count_title_behind_wait() {
+    totals::add([(totals::JOIN_TITLE_BEHIND_WAIT, 1)]);
+}
 pub(crate) mod gputime;
 pub(crate) mod runs;
 pub(crate) mod totals;
@@ -1468,7 +1474,6 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
         recorded(list, stats::SITE_CLAMP_AFTER);
         crate::passes::by(stats::SITE_CLAMP_AFTER);
     }
-    list.note_gpu_barrier_work();
     totals::add([(totals::HOST_WAITS, 1)]);
     let barrier = Buffer {
         sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
@@ -1477,7 +1482,12 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
         offset: 0,
         size: u64::MAX,
     };
-    record_buffers(list, &[barrier]);
+    let joined = join::wait(list, &[], &[barrier]);
+    list.note_gpu_barrier_work();
+    if !joined {
+        record_buffers(list, &[barrier]);
+    }
+    join::waited(list);
 }
 
 fn record_buffers(list: &HostList, barriers: &[Buffer]) {
@@ -1611,6 +1621,7 @@ pub(crate) fn card_copy_before(
     );
     if count > 0 {
         totals::add([(totals::HOST_WAITS, count as u64)]);
+        join::card_wait(list);
         record_buffers(list, &barriers[..count]);
     }
 }
@@ -1633,6 +1644,7 @@ pub(crate) fn card_copy_after(
         dst.as_raw(),
     );
     totals::add([(totals::HOST_WAITS, count as u64)]);
+    join::card_wait(list);
     record_buffers(list, &barriers[..count]);
 }
 
@@ -1700,10 +1712,14 @@ pub(crate) fn wait_for_copy(list: &HostList, phase: Wait, src: &ID3D12Resource, 
             recorded(list, phase.site());
             crate::passes::by(phase.site());
         }
+        totals::add([(totals::HOST_WAITS, count as u64)]);
+        let joined = join::wait(list, &[], &barriers[..count]);
         list.note_gpu_barrier_work();
         list.bump_indirect_epoch();
-        totals::add([(totals::HOST_WAITS, count as u64)]);
-        record_buffers(list, &barriers[..count]);
+        if !joined {
+            record_buffers(list, &barriers[..count]);
+        }
+        join::waited(list);
     } else {
         wait(list, phase);
     }
@@ -1725,12 +1741,16 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    list.note_gpu_barrier_work();
-    list.bump_indirect_epoch();
     let global = wait.global();
     let global = if list.compute { sanitize_compute_global(&global) } else { global };
     totals::add([(totals::HOST_WAITS, 1)]);
-    record_on(list, &[global], &[]);
+    let joined = join::wait(list, &[global], &[]);
+    list.note_gpu_barrier_work();
+    list.bump_indirect_epoch();
+    if !joined {
+        record_on(list, &[global], &[]);
+    }
+    join::waited(list);
 }
 
 /// Records a full barrier of the layer's own into `list`: [`FULL`]
@@ -2029,8 +2049,12 @@ impl Batch {
             if self.full() && globals == [FULL] && textures.is_empty() {
                 return true;
             }
-            if (!self.textures.is_empty() && !globals.is_empty())
-                || ordering_boundary(&self.globals, &self.textures)
+            if !self.textures.is_empty() && !globals.is_empty() {
+                totals::add([(totals::JOIN_TITLE_SPLIT, 1)]);
+                // `VODKA_BARRIER_JOIN`: with the chain through both kept.
+                return join::title(self, globals, textures);
+            }
+            if ordering_boundary(&self.globals, &self.textures)
                 || ordering_boundary(globals, textures)
                 || textures.iter().any(|b| {
                     self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))

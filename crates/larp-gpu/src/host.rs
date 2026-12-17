@@ -2893,6 +2893,9 @@ pub(crate) struct HostList {
     /// or list close (`HostList::queue_barriers` / `flush_pending_barriers`).
     has_pending_barriers: std::sync::atomic::AtomicBool,
     pending_barriers: Mutex<crate::barriers::Batch>,
+    /// A wait of the layer's own was the last thing recorded on the list
+    /// (counted, `crate::barriers::join`).
+    wait_last: std::sync::atomic::AtomicBool,
     /// `VODKA_BARRIER_CENSUS`: the list's simulation
     /// (`crate::barriers::census::Sim`).
     census: Mutex<crate::barriers::census::Sim>,
@@ -8397,6 +8400,7 @@ impl Host {
                 barrier_batches: Mutex::default(),
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
+                wait_last: std::sync::atomic::AtomicBool::new(false),
                 census: Mutex::default(),
                 copy_run: Mutex::default(),
                 copy_run_open: std::sync::atomic::AtomicBool::new(false),
@@ -13215,7 +13219,11 @@ impl HostList {
     ) {
         // A run of copies on the card ends ahead of the title's barriers.
         self.end_copy_run();
+        let wait_last = self.wait_last.swap(false, Ordering::Relaxed);
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        if wait_last && pending.is_empty() {
+            crate::barriers::count_title_behind_wait();
+        }
         if !pending.try_merge(globals, textures) {
             pending.record_on(self);
             pending.clear();
@@ -13231,6 +13239,9 @@ impl HostList {
     pub(crate) fn flush_pending_barriers(&self) {
         if crate::barriers::census::on() && !crate::barriers::census::take_in_work() {
             self.census().host(self.id());
+        }
+        if self.wait_last.load(Ordering::Relaxed) {
+            self.wait_last.store(false, Ordering::Relaxed);
         }
         if !self.has_pending_barriers.load(Ordering::Relaxed) && !self.copy_run_open.load(Ordering::Relaxed) {
             return;
@@ -13258,9 +13269,42 @@ impl HostList {
         if crate::barriers::census::on() {
             self.census().host(self.id());
         }
+        if self.wait_last.load(Ordering::Relaxed) {
+            self.wait_last.store(false, Ordering::Relaxed);
+        }
         if self.has_pending_barriers.load(Ordering::Relaxed) {
             self.flush_pending_barriers_slow();
         }
+    }
+
+    /// Whether title barriers are queued on the list.
+    pub(crate) fn has_queued_barriers(&self) -> bool {
+        self.has_pending_barriers.load(Ordering::Relaxed)
+    }
+
+    /// `f` given the title barriers queued on the list (none: `false`);
+    /// when it returns `true` it recorded them, and the queue is emptied
+    /// (`crate::barriers::join`).
+    pub(crate) fn with_queued_barriers(&self, f: impl FnOnce(&mut crate::barriers::Batch) -> bool) -> bool {
+        self.end_copy_run();
+        if !self.has_pending_barriers.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return false;
+        }
+        let recorded = f(&mut pending);
+        if recorded {
+            pending.clear();
+            self.has_pending_barriers.store(false, Ordering::Relaxed);
+        }
+        recorded
+    }
+
+    /// A wait of the layer's own was (`true`) the last thing recorded.
+    pub(crate) fn set_wait_last(&self, last: bool) {
+        self.wait_last.store(last, Ordering::Relaxed);
     }
 
     /// `VODKA_COPY_RUNS`: the list's run of copies on the card.

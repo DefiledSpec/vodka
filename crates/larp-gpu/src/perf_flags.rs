@@ -100,6 +100,7 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     PRESENT_AHEAD,
     BARRIER_CENSUS,
     BARRIER_DROP,
+    BARRIER_JOIN,
     HEAP_PREPASS,
     SUBMIT_STATS,
     HEAP_PASS_LEAN,
@@ -561,7 +562,8 @@ pub(crate) fn barrier_drop() -> u8 {
         tracing::info!(
             level,
             value = value.as_deref().unwrap_or(""),
-            "perf: DIAGNOSTIC barrier drop, wrong rendering expected: drops {what}; layout transitions, aliasing,              pipeline syncs and the layer's own barriers stay ({BARRIER_DROP})"
+            "perf: DIAGNOSTIC barrier drop, wrong rendering expected: drops {what}; layout transitions, aliasing, \
+             pipeline syncs and the layer's own barriers stay ({BARRIER_DROP})"
         );
         level
     })
@@ -574,6 +576,27 @@ fn barrier_drop_of(value: Option<&str>) -> u8 {
         Some("2" | "all" | "title-all") => 2,
         _ => 0,
     }
+}
+
+const BARRIER_JOIN: &str = "VODKA_BARRIER_JOIN";
+
+/// `VODKA_BARRIER_JOIN=1` (default off): a wait of the layer's own
+/// (`crate::barriers::wait`, the scoped copy waits) recorded while title
+/// barriers are queued on the list goes into the same `Barrier` call as
+/// them instead of a second call, and title calls the queue would split
+/// (textures queued, global entries next) join too. What the two calls
+/// ordered one after the other is kept: wherever the first's sync after
+/// meets the second's sync before, a global barrier from the first's
+/// before to the second's after is added and texture syncs are widened
+/// (`crate::barriers::join`). Counts on the `barriers:` line. Read once.
+#[inline]
+pub(crate) fn barrier_join() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = opt_in(std::env::var(BARRIER_JOIN).ok().as_deref());
+        tracing::info!(on, "perf: the layer's waits and split title calls join the queued title barriers ({BARRIER_JOIN})");
+        on
+    })
 }
 
 const BARRIER_CENSUS: &str = "VODKA_BARRIER_CENSUS";

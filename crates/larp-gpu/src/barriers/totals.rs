@@ -100,7 +100,27 @@ pub(crate) const DROP_KEPT_COPY: usize = 40;
 pub(crate) const DROP_KEPT_RT: usize = 41;
 pub(crate) const DROP_TEXTURE: usize = 42;
 pub(crate) const DROP_LEGACY_UAV: usize = 43;
-pub(crate) const COUNTERS: usize = 44;
+/// Adjacency of the host's calls (counted with `VODKA_BARRIER_JOIN` or
+/// without): waits of the layer's own recorded right behind queued title
+/// barriers (`super::wait`, `super::wait_for_copy`); card-copy waits
+/// recorded while title barriers stay queued; title calls queued right
+/// behind such a wait with nothing between; title calls the queue split
+/// (textures queued, global entries next); and with the switch, the waits
+/// and split title calls joined, the bridging global barriers added,
+/// and joins refused (a split, discard or no-access entry).
+pub(crate) const JOIN_WAIT_BEHIND_TITLE: usize = 44;
+pub(crate) const JOIN_CARD_WAIT_QUEUED: usize = 45;
+pub(crate) const JOIN_TITLE_BEHIND_WAIT: usize = 46;
+pub(crate) const JOIN_TITLE_SPLIT: usize = 47;
+pub(crate) const JOIN_WAITS: usize = 48;
+pub(crate) const JOIN_TITLES: usize = 49;
+pub(crate) const JOIN_BRIDGES: usize = 50;
+pub(crate) const JOIN_REFUSED: usize = 51;
+/// The b33d proof (`super::join` `check`, diagnostics builds): joins
+/// checked and failed.
+pub(crate) const JOIN_CHECKED: usize = 52;
+pub(crate) const JOIN_CHECK_FAILED: usize = 53;
+pub(crate) const COUNTERS: usize = 54;
 
 static TOTAL: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -286,13 +306,13 @@ pub(crate) fn line(frames: f64) {
     *since = Some((now, 0.0));
     drop(since);
     let counts: [u64; COUNTERS] = std::array::from_fn(|i| TOTAL[i].swap(0, Relaxed));
-    if crate::perf_flags::barrier_drop() == 0 {
-        tracing::info!("{}", text(&counts, secs, counted));
+    let f = |i: usize| if counted > 0.0 { counts[i] as f64 / counted } else { 0.0 };
+    let drop = if crate::perf_flags::barrier_drop() == 0 {
+        String::new()
     } else {
-        let f = |i: usize| if counted > 0.0 { counts[i] as f64 / counted } else { 0.0 };
-        tracing::info!(
-            "{} | barrier_drop level={} dropped_buffer={:.1} kept_indirect={:.1} kept_copy={:.1} kept_rt={:.1}              dropped_texture={:.1} dropped_legacy_uav={:.1}",
-            text(&counts, secs, counted),
+        format!(
+            " | barrier_drop level={} dropped_buffer={:.1} kept_indirect={:.1} kept_copy={:.1} kept_rt={:.1} \
+             dropped_texture={:.1} dropped_legacy_uav={:.1}",
             crate::perf_flags::barrier_drop(),
             f(DROP_BUFFER),
             f(DROP_KEPT_INDIRECT),
@@ -300,8 +320,24 @@ pub(crate) fn line(frames: f64) {
             f(DROP_KEPT_RT),
             f(DROP_TEXTURE),
             f(DROP_LEGACY_UAV),
-        );
-    }
+        )
+    };
+    tracing::info!(
+        "{}{drop} | join on={} wait_behind_title={:.1} card_wait_title_queued={:.1} title_behind_wait={:.1} \
+         title_split={:.1} joined_waits={:.1} joined_titles={:.1} bridges={:.1} refused={:.1} checked={:.1} check_failed={}",
+        text(&counts, secs, counted),
+        u8::from(crate::perf_flags::barrier_join()),
+        f(JOIN_WAIT_BEHIND_TITLE),
+        f(JOIN_CARD_WAIT_QUEUED),
+        f(JOIN_TITLE_BEHIND_WAIT),
+        f(JOIN_TITLE_SPLIT),
+        f(JOIN_WAITS),
+        f(JOIN_TITLES),
+        f(JOIN_BRIDGES),
+        f(JOIN_REFUSED),
+        f(JOIN_CHECKED),
+        counts[JOIN_CHECK_FAILED],
+    );
     super::gputime::line(secs, counted);
     super::census::line(secs, counted, if counted > 0.0 { counts[CALLS] as f64 / counted } else { 0.0 });
 }
