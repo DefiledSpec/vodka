@@ -101,6 +101,7 @@ pub(crate) const VODKA_SWITCHES: &[&str] = &[
     BARRIER_CENSUS,
     BARRIER_DROP,
     BARRIER_JOIN,
+    GPU_RANK,
     HEAP_PREPASS,
     SUBMIT_STATS,
     HEAP_PASS_LEAN,
@@ -575,6 +576,35 @@ fn barrier_drop_of(value: Option<&str>) -> u8 {
         Some("1" | "buffer" | "title-buffer") => 1,
         Some("2" | "all" | "title-all") => 2,
         _ => 0,
+    }
+}
+
+const GPU_RANK: &str = "VODKA_GPU_RANK";
+
+/// `VODKA_GPU_RANK` (default off): which pipelines and title lists take
+/// the card's time, sampled one frame in N (`crate::gpurank`): `1`, `on`:
+/// N = 16; a number from 2: N; `all`: every frame. 0: off. Read once.
+#[inline]
+pub(crate) fn gpu_rank() -> u32 {
+    static EVERY: OnceLock<u32> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let value = std::env::var(GPU_RANK).ok();
+        let every = gpu_rank_of(value.as_deref());
+        tracing::info!(
+            every,
+            "perf: GPU time by pipeline and title list, sampled one frame in `every` (0: off) ({GPU_RANK})"
+        );
+        every
+    })
+}
+
+/// [`gpu_rank`]'s one frame in N for a value (0: off).
+fn gpu_rank_of(value: Option<&str>) -> u32 {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("" | "0" | "off" | "false") => 0,
+        Some("1" | "on" | "true" | "yes") => 16,
+        Some("all" | "every") => 1,
+        Some(n) => n.parse::<u32>().map_or(16, |n| n.max(1)),
     }
 }
 

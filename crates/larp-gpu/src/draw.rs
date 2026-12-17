@@ -6187,6 +6187,8 @@ impl State {
             // The title may release the pipeline before it submits the list.
             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
+        // `VODKA_GPU_RANK`: the pipeline of the draw or dispatch.
+        crate::gpurank::used(list, &p.name, compute);
         // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
         // across all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
         // (Of the stages, which do not change: `crate::pipeline::host::Binds`.)

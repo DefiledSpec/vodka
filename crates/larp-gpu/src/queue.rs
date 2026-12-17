@@ -247,7 +247,7 @@ fn submit_cut(this: This, lists: &[This]) {
     }
     // `VODKA_GPU_PROFILE`: the submission's number in the frame, for its
     // host lists' names (`crate::gpuprofile`).
-    let profiled = crate::gpuprofile::on().then(|| crate::gpuprofile::title_submission(this as usize, queue(this).kind));
+    let profiled = crate::gpuprofile::tagging().then(|| crate::gpuprofile::title_submission(this as usize, queue(this).kind));
     let mut place = 0u32;
     let held = lock(&queue(this).held);
     let first = if held.is_empty() {
@@ -370,7 +370,7 @@ impl Ahead {
         let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
         // `VODKA_GPU_PROFILE`: the host lists' names (`crate::gpuprofile`).
-        if crate::gpuprofile::on() {
+        if crate::gpuprofile::tagging() {
             let sub = crate::gpuprofile::title_submission(this as usize, queue(this).kind);
             let mut place = 0;
             for (taken, order) in &head {

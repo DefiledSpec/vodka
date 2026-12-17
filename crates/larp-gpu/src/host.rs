@@ -2913,6 +2913,8 @@ pub(crate) struct HostList {
     /// `VODKA_GPU_PROFILE`: who submitted it, what was recorded into it,
     /// and its sections' timestamps (`crate::gpuprofile`).
     pub(crate) prof: crate::gpuprofile::OnList,
+    /// `VODKA_GPU_RANK` (`crate::gpurank`).
+    pub(crate) rank: crate::gpurank::OnList,
     /// A logically closed title recording whose worker left the native list
     /// open. Only the submitter can append commands after that handoff.
     pending_close: std::sync::atomic::AtomicBool,
@@ -8410,6 +8412,7 @@ impl Host {
                 copy_run_open: std::sync::atomic::AtomicBool::new(false),
                 bar_times: crate::barriers::gputime::OnList::default(),
                 prof: crate::gpuprofile::OnList::default(),
+                rank: crate::gpurank::OnList::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicU16::new(0),
                 _alive: Counted::new(),
@@ -10779,6 +10782,7 @@ impl Host {
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
                         crate::barriers::gputime::landed(flight.lists[i].host());
                         crate::gpuprofile::landed(flight.lists[i].host());
+                        crate::gpurank::landed(flight.lists[i].host());
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     if let Some(card) = flight.card {
@@ -13018,6 +13022,7 @@ impl HostList {
         self.flush_pending_barriers();
         crate::barriers::gputime::close(self);
         crate::gpuprofile::close(self);
+        crate::gpurank::close(self);
         if self.has_gpu_work() {
             crate::cardzones::close(self);
         } else {
@@ -13142,6 +13147,7 @@ impl HostList {
         }
         self.bar_times.reset();
         self.prof.reset();
+        self.rank.reset();
         self.indirect_epoch.store(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
@@ -13240,6 +13246,7 @@ impl HostList {
         if !pending.try_merge(globals, textures) {
             pending.record_on(self);
             pending.clear();
+            crate::gpurank::boundary(self);
             let _ = pending.try_merge(globals, textures);
         }
         self.has_pending_barriers.store(true, Ordering::Relaxed);
@@ -13273,6 +13280,8 @@ impl HostList {
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
         pending.record_on(self);
         pending.clear();
+        drop(pending);
+        crate::gpurank::boundary(self);
     }
 
     /// Records the title barriers queued on the list, if any: ahead of a
@@ -16370,6 +16379,7 @@ impl Meter {
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         crate::gpuprofile::frame();
+        crate::gpurank::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;

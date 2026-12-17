@@ -116,7 +116,7 @@ pub(crate) struct OnList {
 impl OnList {
     /// For a list opened again.
     pub(crate) fn reset(&self) {
-        if !on() {
+        if !tagging() {
             return;
         }
         self.draws.store(0, Relaxed);
@@ -138,6 +138,9 @@ pub(crate) const INDIRECT: u8 = 2;
 /// `list`.
 #[inline(always)]
 pub(crate) fn count(list: &HostList, what: u8) {
+    if what == INDIRECT {
+        crate::gpurank::indirect(list);
+    }
     if !on() {
         return;
     }
@@ -168,10 +171,35 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
-    if on() {
+    if tagging() {
         FRAME.fetch_add(1, Relaxed);
+    }
+    if on() {
         FRAMES.fetch_add(1, Relaxed);
     }
+}
+
+/// Whether title lists are tagged with their place in the frame: with
+/// the profile or with `VODKA_GPU_RANK` (`crate::gpurank`).
+#[inline(always)]
+pub(crate) fn tagging() -> bool {
+    on() || crate::gpurank::on()
+}
+
+/// The number of the frame being recorded ([`frame`]; with [`tagging`]).
+pub(crate) fn frame_number() -> u64 {
+    FRAME.load(Relaxed)
+}
+
+/// `who` of a host list: its title queue, submission and place, tagged
+/// when last submitted (0: none).
+pub(crate) fn who_of(list: &HostList) -> u64 {
+    list.prof.who.load(Relaxed)
+}
+
+/// [`who_name`] for `crate::gpurank`.
+pub(crate) fn who_name_of(who: u64) -> String {
+    who_name(who)
 }
 
 /// A title submission: the queue's place in [`TITLE_QUEUES`] and the
@@ -230,7 +258,7 @@ fn who_name(who: u64) -> String {
 /// queue runs them (`order`, places in `taken`), from `place` on, which
 /// moves past them.
 pub(crate) fn tag(sub: Submission, place: &mut u32, taken: &[crate::list::Detached], order: &[usize]) {
-    if !on() {
+    if !tagging() {
         return;
     }
     for &i in order {

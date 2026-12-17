@@ -89,6 +89,7 @@ pub mod hdr;
 mod finals;
 pub mod cardzones;
 mod gpuprofile;
+mod gpurank;
 mod fillclose;
 mod formatviews;
 mod hairtables;
